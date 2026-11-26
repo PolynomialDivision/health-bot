@@ -1,0 +1,103 @@
+[
+  {
+    "Id": "1111111111111111111111111111111111111111111111111111111111111111",
+    "Name": "/wiki",
+    "RestartCount": 0,
+    "State": {"Status": "running", "Running": true, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 4242, "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-20T06:00:00.123456789Z", "FinishedAt": "2026-10-20T05:59:58.5Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/wiki:1.0", "Labels": {"house-infra.stack": "wiki"}}
+  },
+  {
+    "Id": "2222222222222222222222222222222222222222222222222222222222222222",
+    "Name": "/backup-job",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-21T03:00:00Z", "FinishedAt": "2026-10-21T03:12:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/backup:2", "Labels": {"house-infra.stack": "backup"}}
+  },
+  {
+    "Id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "Name": "/db-migrate",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 1, "Error": "",
+              "StartedAt": "2026-10-21T08:00:00Z", "FinishedAt": "2026-10-21T08:00:03Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/wiki:1.0", "Labels": {"house-infra.stack": "wiki"}}
+  },
+  {
+    "Id": "4444444444444444444444444444444444444444444444444444444444444444",
+    "Name": "/chat-bridge",
+    "RestartCount": 2,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-21T07:00:00Z", "FinishedAt": "2026-10-21T09:00:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/bridge:3", "Labels": {"house-infra.stack": "matrix",
+               "com.docker.compose.project": "matrix"}}
+  },
+  {
+    "Id": "5555555555555555555555555555555555555555555555555555555555555555",
+    "Name": "/media-server",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 143, "Error": "",
+              "StartedAt": "2026-10-19T10:00:00Z", "FinishedAt": "2026-10-21T08:30:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/media:latest", "Labels": null}
+  },
+  {
+    "Id": "6666666666666666666666666666666666666666666666666666666666666666",
+    "Name": "/indexer",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": true, "Dead": false, "Pid": 0,
+              "ExitCode": 137, "Error": "",
+              "StartedAt": "2026-10-21T06:00:00Z", "FinishedAt": "2026-10-21T06:40:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/indexer:5", "Labels": {}}
+  },
+  {
+    "Id": "7777777777777777777777777777777777777777777777777777777777777777",
+    "Name": "/web-app",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-20T06:00:00Z", "FinishedAt": "2026-10-21T09:58:30Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/web:4", "Labels": {"house-infra.stack": "web"}}
+  },
+  {
+    "Id": "8888888888888888888888888888888888888888888888888888888888888888",
+    "Name": "/worker",
+    "RestartCount": 5,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 2, "Error": "",
+              "StartedAt": "2026-10-21T07:10:00Z", "FinishedAt": "2026-10-21T07:10:01Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 5}},
+    "Config": {"Image": "example/worker:1", "Labels": {"house-infra.stack": "jobs"}}
+  },
+  {
+    "Id": "9999999999999999999999999999999999999999999999999999999999999999",
+    "Name": "/one-shot-done",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-21T05:00:00Z", "FinishedAt": "2026-10-21T05:00:09Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 3}},
+    "Config": {"Image": "example/setup:1", "Labels": {"house-infra.stack": "jobs"}}
+  },
+  {
+    "Id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "Name": "/never-ran",
+    "RestartCount": 0,
+    "State": {"Status": "created", "Running": false, "OOMKilled": false, "Dead": false, "Pid": 0,
+              "ExitCode": 0, "Error": "",
+              "StartedAt": "0001-01-01T00:00:00Z", "FinishedAt": "0001-01-01T00:00:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/idle:1", "Labels": {}}
+  }
+]

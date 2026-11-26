@@ -1,0 +1,127 @@
+# health-bot configuration
+# Copy to /app/config/config.toml inside the container.
+
+# ── Matrix credentials ────────────────────────────────────────────────────────
+[matrix]
+homeserver   = "https://matrix.your-server.com"
+user_id      = "@health-bot:your-server.com"
+# Secrets may instead come from MATRIX_ACCESS_TOKEN / MATRIX_RECOVERY_KEY.
+access_token = "syt_xxxxxxxxxxxxxxxxxxxxxxxxxx"
+device_id    = "HEALTHBOT01"
+# recovery_key = "..."  # optional: needed for cross-signing restore
+
+# ── Security ──────────────────────────────────────────────────────────────────
+[security]
+# Only these users can invite the bot to rooms.
+allowed_inviters = ["@admin:your-server.com"]
+# Rooms the bot may join: room IDs, [] for none, or "all" for every room.
+# Required: without it the bot refuses to start.
+allowed_rooms = ["!REPLACE_ME:example.org"]
+# Members of these rooms may also open a private chat with the bot.
+# dm_rooms = ["!REPLACE_ME:example.org"]
+# Only these users can run admin commands.
+admin_users      = ["@admin:your-server.com"]
+encryption_strategy = "identity_based"  # all_devices | identity_based | only_trusted
+# Whose devices count: "cross_signed" = every device you signed with your
+# own identity (a new identity is accepted), "verified" = only after
+# !admin verify (a new identity needs !reset-trust and a new verification).
+trust = "cross_signed"
+
+# ── Rooms ────────────────────────────────────────────────────────────────────
+[rooms]
+# Primary room: commands and daily reports are posted here.
+room_id = "!your-health-room:your-server.com"
+# Optional: post critical/warning alerts to a separate room.
+# alert_room_id = "!your-alerts-room:your-server.com"
+
+# ── Unraid server ─────────────────────────────────────────────────────────────
+[unraid]
+name     = "NAS"
+host     = "192.168.100.41"
+port     = 22
+username = "root"
+
+# Authentication: use key_path for production (never password in production).
+# The key file must be mounted into the container and readable by uid 1000:
+#   docker run -v /path/to/id_ed25519:/app/keys/id_ed25519:ro ...
+# password = "your-root-password"
+key_path       = "/app/keys/id_ed25519"
+# key_passphrase = ""
+
+# SSH command timeout in seconds.
+timeout_secs = 30
+
+# SSH host key verification (strongly recommended, prevents MITM attacks).
+# Get the value with: ssh-keyscan -t ed25519 192.168.100.41 | awk '{print $3}'
+# known_host_key = "AAAAC3NzaC1lZDI1NTE5AAAAI..."
+
+# ── Server-side setup (required for production) ────────────────────────────────
+# Install health-collect.sh on Unraid as a ForceCommand to restrict what this
+# SSH key can do. Even if the key is leaked, only approved read-only commands run.
+#
+# 1. Copy health-collect to Unraid (the source is house-infra scripts/unraid/health-collect.sh;
+#    DEPLOY.md step 2 has the flash copy that survives a reboot):
+#      scp scripts/unraid/health-collect.sh root@192.168.100.41:/usr/local/bin/health-collect
+#      ssh root@192.168.100.41 "chmod 700 /usr/local/bin/health-collect"
+#
+# 2. Add to /boot/config/ssh/root/authorized_keys (use a DEDICATED key, not your personal key):
+#      command="/usr/local/bin/health-collect",no-pty,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-user-rc ssh-ed25519 AAAA...botkey... health-bot
+
+# ── Reporting schedule ────────────────────────────────────────────────────────
+[schedule]
+daily_report_time  = "08:00"   # HH:MM in the timezone below
+weekly_summary_day = 0         # 0=Sunday, 1=Monday … 6=Saturday
+timezone           = "Europe/Berlin"
+poll_interval_secs = 60        # How often to check for alerts (seconds)
+
+# ── Alert thresholds ──────────────────────────────────────────────────────────
+[thresholds]
+disk_temp_warning_c   = 50     # °C: yellow alert
+disk_temp_critical_c  = 60     # °C: red alert
+storage_warning_pct   = 85     # % full: yellow alert
+storage_critical_pct  = 95     # % full: red alert
+memory_warning_pct    = 85     # % used: yellow alert
+backup_stale_hours    = 25     # hours since last backup before alert
+docker_restart_warning = 5     # restart count before alert
+smart_realloc_warning = 100    # reallocated sector count before alert
+
+# ── Alert deduplication ───────────────────────────────────────────────────────
+[alerts]
+# Minimum seconds between repeated alerts for the same issue.
+# Default: 3600 (1 hour). Set to 0 to disable dedup (not recommended).
+cooldown_secs = 86400
+
+# ── Backup jobs to monitor ────────────────────────────────────────────────────
+# Add one [[backups]] block per backup job.
+[[backups]]
+name         = "MariaDB"
+path         = "/mnt/user/backup/mariadb/"
+pattern      = "*.sql.gz"
+max_age_hours = 25
+
+# [[backups]]
+# name         = "Nextcloud"
+# path         = "/mnt/user/backup/nextcloud/"
+# pattern      = "*.tar.gz"
+# max_age_hours = 48
+
+[security.verification]
+# Users allowed to complete first-time verification. If omitted or empty,
+# an explicit allowed_inviters list is used as the fallback.
+allowed_users = ["@you:matrix.org"]
+# Also allow first-time verification for users sharing a joined room with the bot.
+allow_users_from_joined_rooms = false
+# SAS-only verification limits.
+flow_timeout_secs = 300
+grant_ttl_secs = 600
+max_concurrent = 8
+
+[security.admin_dm]
+# Admins can open a direct chat with the bot and manage it there:
+#   !admin status | verify | settings | set <key> <value> | unset <key>
+# `!admin verify` starts mutual emoji (SAS) verification with you.
+enabled = true
+# Only accept admin commands in end-to-end encrypted direct chats.
+require_encryption = true
+# Only accept admin commands from a device that counts under `trust` above.
+require_verified_device = false

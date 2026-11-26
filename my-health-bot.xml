@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>health-bot</Name>
+  <Repository>backwarmetro/health-bot:latest</Repository>
+  <Registry>https://hub.docker.com/r/backwarmetro/health-bot/</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project/>
+  <ReadMe/>
+  <Overview>Matrix bot that monitors Unraid system health via SSH and posts alerts and daily reports. Tracks array state, disk SMART, temperatures, storage, Docker containers, UPS, and backups.</Overview>
+  <Category>Tools:</Category>
+  <WebUI/>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled></DateInstalled>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Store (Matrix session + state)" Target="/app/store" Default="/mnt/user/appdata/health-bot/store" Mode="rw" Description="Persistent storage for Matrix session data and alert state. Must survive container restarts." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/health-bot/store</Config>
+  <Config Name="Config directory" Target="/app/config" Default="/mnt/user/appdata/health-bot/config" Mode="ro" Description="Directory containing config.toml. Mounted read-only." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/health-bot/config</Config>
+  <Config Name="SSH key directory" Target="/app/keys" Default="/mnt/user/appdata/health-bot/keys" Mode="ro" Description="Directory containing id_ed25519 (the bot SSH private key). Must be chmod 600 owned by uid 1000. Mounted read-only." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/health-bot/keys</Config>
+  <Config Name="Log level" Target="RUST_LOG" Default="health_bot=info,matrix_sdk=warn" Mode="" Description="Logging verbosity. Use health_bot=debug to see every SSH command sent. Options: error, warn, info, debug." Type="Variable" Display="advanced" Required="false" Mask="false">health_bot=info,matrix_sdk=warn</Config>
+</Container>

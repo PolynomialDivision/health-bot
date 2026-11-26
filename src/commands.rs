@@ -1,0 +1,283 @@
+use anyhow::Result;
+use matrix_sdk::ruma::OwnedUserId;
+use mxbot_common::{
+    command::{Commands, Parsed, Spec},
+    matrix_sdk,
+};
+use tracing::error;
+
+use crate::{context::BotContext, reports};
+
+/// A `!health` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sub {
+    Summary,
+    Full,
+    Disks,
+    Parity,
+    Cache,
+    Backups,
+    Docker,
+    System,
+    Ups,
+    Alerts,
+    Help,
+    Unknown(String),
+}
+
+/// The `!health` subcommands, in the order of the help. Only in this
+/// spelling, and a reply's quoted fallback makes a message no command.
+const COMMANDS: Commands = Commands::family(
+    "health",
+    &[
+        Spec::new("", "📋", "summary and score").aliases(&["summary"]),
+        Spec::new("full", "📑", "complete report"),
+        Spec::new("disks", "💽", "SMART and space").aliases(&["disk"]),
+        Spec::new("parity", "🛡️", "parity and drives"),
+        Spec::new("cache", "⚡", "cache pool"),
+        Spec::new("backups", "💾", "backup age").aliases(&["backup"]),
+        Spec::new("docker", "🐳", "containers"),
+        Spec::new("system", "🖥️", "CPU, RAM, uptime"),
+        Spec::new("ups", "🔋", "UPS battery"),
+        Spec::new("alerts", "🔕", "muted alerts"),
+        Spec::new("help", "", "this help").aliases(&["?"]).hidden(),
+    ],
+)
+.case_sensitive()
+.raw_body();
+
+/// The subcommand of a `!health` message; words after it are ignored.
+fn parse(body: &str) -> Option<Sub> {
+    Some(match COMMANDS.parse(body) {
+        Parsed::Run(invocation) => match invocation.spec.name {
+            "" => Sub::Summary,
+            "full" => Sub::Full,
+            "disks" => Sub::Disks,
+            "parity" => Sub::Parity,
+            "cache" => Sub::Cache,
+            "backups" => Sub::Backups,
+            "docker" => Sub::Docker,
+            "system" => Sub::System,
+            "ups" => Sub::Ups,
+            "alerts" => Sub::Alerts,
+            _ => Sub::Help,
+        },
+        Parsed::Unknown(word) => Sub::Unknown(word.to_owned()),
+        Parsed::Refused(_) | Parsed::NotOurs => return None,
+    })
+}
+
+/// Dispatch a `!health` command, returning the reply text or None.
+pub async fn handle(ctx: &BotContext, _sender: &OwnedUserId, body: &str) -> Result<Option<String>> {
+    let Some(sub) = parse(body) else {
+        return Ok(None);
+    };
+    match sub {
+        Sub::Summary => collect_and_format(ctx, reports::summary_report).await,
+        Sub::Full => collect_and_format(ctx, reports::full_report).await,
+        Sub::Disks => collect_and_format(ctx, reports::disks_report).await,
+        Sub::Parity => collect_and_format(ctx, reports::parity_report).await,
+        Sub::Cache => collect_and_format(ctx, reports::cache_report).await,
+        Sub::Backups => collect_and_format(ctx, reports::backups_report).await,
+        Sub::Docker => collect_and_format(ctx, reports::docker_report).await,
+        Sub::System => collect_and_format(ctx, reports::system_report).await,
+        Sub::Ups => collect_and_format(ctx, reports::ups_report).await,
+        Sub::Alerts => cmd_alerts(ctx).await,
+        Sub::Help => Ok(Some(help_text())),
+        Sub::Unknown(unknown) => Ok(Some(format!(
+            "🤔 I don't know '{}'.\n💡 Try !health help",
+            unknown
+        ))),
+    }
+}
+
+async fn collect_and_format<F>(ctx: &BotContext, fmt: F) -> Result<Option<String>>
+where
+    F: Fn(&crate::providers::unraid::types::UnraidSnapshot) -> String,
+{
+    // Poll all providers; for Phase 1 we use the first Unraid one.
+    let provider = match ctx.providers.first() {
+        Some(p) => p,
+        None => return Ok(Some("⚠️ No server to monitor is configured.".to_owned())),
+    };
+
+    match provider.snapshot().await {
+        Ok(snap) => {
+            if let Some(unraid) = snap.data.as_unraid() {
+                Ok(Some(fmt(unraid)))
+            } else {
+                Ok(Some("⚠️ The server sent no Unraid data.".to_owned()))
+            }
+        }
+        Err(e) => {
+            error!("Snapshot failed: {e}");
+            Ok(Some(format!("❌ Could not collect data:\n{e}")))
+        }
+    }
+}
+
+async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
+    let state = ctx.state.lock().await;
+    if state.last_alert_sent.is_empty() {
+        return Ok(Some("✅ No active alerts.".to_owned()));
+    }
+    let now = chrono::Utc::now();
+    let mut lines = vec!["🔕 **Muted alerts**".to_owned()];
+    for (code, last_sent) in &state.last_alert_sent {
+        let age_secs = now.signed_duration_since(*last_sent).num_seconds().max(0) as u64;
+        let cooldown = ctx.config.alerts.cooldown_secs;
+        let remaining = cooldown.saturating_sub(age_secs);
+        if remaining > 0 {
+            // ISSUE #9 fix: show friendly label + short remaining time.
+            // Raw codes like "container_not_running:plex-media-server" are
+            // 40+ chars and meaningless to non-developers on mobile.
+            let label = friendly_alert_label(code);
+            let mins = remaining / 60;
+            lines.push(format!("• {label}"));
+            lines.push(format!("  ⏳ again in {mins} min"));
+        }
+    }
+    if lines.len() == 1 {
+        return Ok(Some("✅ No muted alerts.".to_owned()));
+    }
+    Ok(Some(lines.join("\n")))
+}
+
+/// Convert an internal alert code into a short human-readable label.
+fn friendly_alert_label(code: &str) -> String {
+    // Format: "category:target" or just "category"
+    let (category, target) = code
+        .split_once(':')
+        .map(|(c, t)| (c, Some(t)))
+        .unwrap_or((code, None));
+
+    let desc = match category {
+        "disk_smart_fail" => "SMART failure",
+        "disk_status" => "Disk status error",
+        "disk_realloc" => "Reallocated sectors",
+        "disk_pending" => "Pending sectors",
+        "disk_temp_warn" => "Disk temp elevated",
+        "disk_temp_crit" => "Disk temp critical",
+        "storage_warn" => "Storage high",
+        "storage_crit" => "Storage critical",
+        "array_degraded" => "Array degraded",
+        "array_error" => "Array error",
+        "array_stopped" => "Array stopped",
+        "parity_errors" => "Parity errors",
+        "high_memory" => "High memory usage",
+        "container_not_running" => "Container down",
+        "container_restarts" => "Container restarting",
+        "container_exited" => "Container stopped",
+        "container_unhealthy" => "Container unhealthy",
+        "backup_missing" => "Backup missing",
+        "backup_stale" => "Backup stale",
+        "ups_on_battery" => "UPS on battery",
+        "ups_low_battery" => "UPS battery critical",
+        "ssh_unavailable" => "Server unreachable",
+        other => other,
+    };
+
+    match target {
+        Some(t) => format!("{desc} ({t})"),
+        None => desc.to_owned(),
+    }
+}
+
+/// ISSUE #4 fix: no padding spaces for fake column alignment.
+/// Proportional fonts on mobile render spaces at varying widths,
+/// making aligned columns look jagged. Natural line breaks read better.
+fn help_text() -> String {
+    COMMANDS.help("🏥 **Health Bot**\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_codes_get_short_labels() {
+        assert_eq!(
+            friendly_alert_label("disk_temp_crit:sdb"),
+            "Disk temp critical (sdb)"
+        );
+        assert_eq!(friendly_alert_label("array_degraded"), "Array degraded");
+        assert_eq!(
+            friendly_alert_label("container_not_running:plex"),
+            "Container down (plex)"
+        );
+        assert_eq!(friendly_alert_label("something_new:x"), "something_new (x)");
+    }
+
+    // Pinned before the move to mxbot_common::command: what admins get must
+    // not change with it.
+    #[test]
+    fn command_corpus_is_pinned() {
+        let unknown = |word: &str| Some(Sub::Unknown(word.to_owned()));
+        let corpus = [
+            ("!health", Some(Sub::Summary)),
+            ("  !health  ", Some(Sub::Summary)),
+            ("!health summary", Some(Sub::Summary)),
+            ("!health full", Some(Sub::Full)),
+            ("!health disks", Some(Sub::Disks)),
+            ("!health disk", Some(Sub::Disks)),
+            ("!health parity", Some(Sub::Parity)),
+            ("!health cache", Some(Sub::Cache)),
+            ("!health backups", Some(Sub::Backups)),
+            ("!health backup", Some(Sub::Backups)),
+            ("!health docker", Some(Sub::Docker)),
+            ("!health system", Some(Sub::System)),
+            ("!health ups", Some(Sub::Ups)),
+            ("!health alerts", Some(Sub::Alerts)),
+            ("!health help", Some(Sub::Help)),
+            ("!health ?", Some(Sub::Help)),
+            ("!health   disks  sdb", Some(Sub::Disks)),
+            ("!health\tdocker", Some(Sub::Docker)),
+            ("!health\nups", Some(Sub::Ups)),
+            ("!health Disks", unknown("Disks")),
+            ("!health HELP", unknown("HELP")),
+            ("!health bogus x", unknown("bogus")),
+            ("!health 🩺", unknown("🩺")),
+            ("!Health", None),
+            ("!HEALTH disks", None),
+            ("!healthy", None),
+            ("!health-disks", None),
+            ("health", None),
+            ("", None),
+            ("x !health", None),
+            ("!admin", None),
+            ("> <@a:x> !health\n\n!health", None),
+        ];
+        for (body, expected) in corpus {
+            assert_eq!(parse(body), expected, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn help_is_pinned() {
+        assert_eq!(
+            help_text(),
+            "🏥 **Health Bot**\n\
+             \n\
+             📋 !health: summary and score\n\
+             📑 !health full: complete report\n\
+             💽 !health disks: SMART and space\n\
+             🛡️ !health parity: parity and drives\n\
+             ⚡ !health cache: cache pool\n\
+             💾 !health backups: backup age\n\
+             🐳 !health docker: containers\n\
+             🖥️ !health system: CPU, RAM, uptime\n\
+             🔋 !health ups: UPS battery\n\
+             🔕 !health alerts: muted alerts"
+        );
+    }
+
+    #[test]
+    fn help_lists_every_subcommand() {
+        let help = help_text();
+        for sub in [
+            "full", "disks", "parity", "cache", "backups", "docker", "system", "ups", "alerts",
+        ] {
+            assert!(help.contains(&format!("!health {sub}")), "missing {sub}");
+        }
+    }
+}

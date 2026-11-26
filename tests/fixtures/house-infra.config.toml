@@ -1,0 +1,73 @@
+# Rendered by Ansible from stacks/matrix-bots/secrets/health-bot.config.toml.j2. Do not edit on the host.
+[matrix]
+homeserver = "http://tuwunel:8008"
+user_id = "@health-bot:example.org"
+device_id = "HOUSEINFRAHEALTHBOT"
+# access_token: MATRIX_ACCESS_TOKEN from session/matrix.env (roles/matrix_accounts).
+
+[security]
+admin_users = ["@sam:example.org", "@admin2:example.org"]
+allowed_inviters = ["@sam:example.org", "@admin2:example.org"]
+allowed_rooms = ["!room:example.org"]
+dm_rooms = ["!room:example.org"]
+encryption_strategy = "identity_based"
+# verified: a person's identity as verified with the bot (!admin verify); a new identity stops
+# everything until they verify again. cross_signed: every device they signed with their
+# current identity; a new identity is accepted and logged (mxbot-common, 2026-10-19).
+trust = "cross_signed"
+
+[security.verification]
+allowed_users = []
+allow_users_from_joined_rooms = true
+
+[security.admin_dm]
+enabled = true
+require_encryption = true
+require_verified_device = false
+# Also the bot's broadcast posts (digests, reminders) into the admins' private chats.
+receive_broadcasts = false
+
+[rooms]
+room_id = "!room:example.org"   # its own room (make matrix-rooms)
+
+[unraid]
+name = "NAS"
+host = "192.168.100.41"
+port = 22
+username = "root"
+key_path = "/app/keys/id_ed25519"
+timeout_secs = 30
+known_host_key = "AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKE"
+
+[schedule]
+daily_report_time = "08:00"
+weekly_summary_day = 1        # Monday
+timezone = "Europe/Berlin"
+poll_interval_secs = 60
+
+[thresholds]
+disk_temp_warning_c = 50
+disk_temp_critical_c = 60
+storage_warning_pct = 85
+storage_critical_pct = 95
+memory_warning_pct = 85
+backup_stale_hours = 25
+docker_restart_warning = 5
+smart_realloc_warning = 100
+
+# Prometheus' firing alerts (stacks/monitoring rules: backups, the sites, certificates, Nextcloud)
+# are posted like the bot's own findings, with the same cooldown (ANSIBLE_REVIEW AR-03; over the
+# network metrics-matrix-bots).
+[prometheus]
+url = "http://prometheus:9090"
+
+[alerts]
+cooldown_secs = 86400
+
+# stacks/backup writes state/last-success after every complete run (docs/BACKUPS.md): a night
+# without one (a failed dump, an unreadable file, a stale tuwunel backup) is reported here.
+[[backups]]
+name = "House backup (restic)"
+path = "/mnt/user/backup/house/state"
+pattern = "last-success"
+max_age_hours = 36

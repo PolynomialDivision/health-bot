@@ -1,0 +1,85 @@
+[
+  {
+    "Id": "aaaa111111111111111111111111111111111111111111111111111111111111",
+    "Name": "/notes",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 0, "Error": "",
+              "StartedAt": "2026-10-19T06:00:00Z", "FinishedAt": "2026-10-20T18:00:01Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/notes:2", "Labels": {"house-infra.stack": "notes",
+               "com.docker.compose.project": "notes", "com.docker.compose.service": "app"}}
+  },
+  {
+    "Id": "aaaa222222222222222222222222222222222222222222222222222222222222",
+    "Name": "/photos",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 143, "Error": "",
+              "StartedAt": "2026-10-19T06:00:00Z", "FinishedAt": "2026-10-20T18:00:02Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/photos:5", "Labels": {"house-infra.stack": "photos"}}
+  },
+  {
+    "Id": "aaaa333333333333333333333333333333333333333333333333333333333333",
+    "Name": "/search",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 137, "Error": "",
+              "StartedAt": "2026-10-19T06:00:00Z", "FinishedAt": "2026-10-20T18:00:12Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/search:7", "Labels": {"house-infra.stack": "search"}}
+  },
+  {
+    "Id": "aaaa444444444444444444444444444444444444444444444444444444444444",
+    "Name": "/files",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 128,
+              "Error": "error while creating mount source path '/mnt/user/example': mkdir /mnt/user/example: no such device",
+              "StartedAt": "0001-01-01T00:00:00Z", "FinishedAt": "2026-10-21T04:00:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/files:1", "Labels": {"house-infra.stack": "files"}}
+  },
+  {
+    "Id": "aaaa555555555555555555555555555555555555555555555555555555555555",
+    "Name": "/cache",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": true, "Dead": false, "Pid": 0, "ExitCode": 137, "Error": "",
+              "StartedAt": "2026-10-20T06:00:00Z", "FinishedAt": "2026-10-21T02:00:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/cache:6", "Labels": {"house-infra.stack": "cache"}}
+  },
+  {
+    "Id": "aaaa666666666666666666666666666666666666666666666666666666666666",
+    "Name": "/importer",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 1, "Error": "",
+              "StartedAt": "2026-10-20T06:00:00Z", "FinishedAt": "2026-10-20T06:00:04Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/importer:1", "Labels": {"house-infra.stack": "jobs"}}
+  },
+  {
+    "Id": "aaaa777777777777777777777777777777777777777777777777777777777777",
+    "Name": "/legacy-tool",
+    "RestartCount": 0,
+    "State": {"Status": "exited", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 1, "Error": "",
+              "StartedAt": "2026-10-20T06:00:00Z", "FinishedAt": "2026-10-20T06:00:04Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/legacy:0.9", "Labels": {"house-infra.stack": "jobs",
+               "house-infra.health.ignore": "true"}}
+  },
+  {
+    "Id": "aaaa888888888888888888888888888888888888888888888888888888888888",
+    "Name": "/sidecar",
+    "RestartCount": 0,
+    "State": {"Status": "created", "Running": false, "Paused": false, "Restarting": false,
+              "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 0, "Error": "",
+              "StartedAt": "0001-01-01T00:00:00Z", "FinishedAt": "0001-01-01T00:00:00Z"},
+    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+    "Config": {"Image": "example/sidecar:1", "Labels": {"house-infra.health.ignore": "true"}}
+  }
+]

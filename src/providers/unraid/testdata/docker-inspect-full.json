@@ -1,0 +1,461 @@
+[
+  {
+    "Id": "1111111111111111111111111111111111111111111111111111111111111111",
+    "Created": "2026-10-30T05:59:50.987654321Z",
+    "Path": "/entrypoint.sh",
+    "Args": [
+      "--password=fake-not-a-secret-vault-arg"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 4242,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-30T06:00:00.123456789Z",
+      "FinishedAt": "2026-10-30T05:59:58.5Z",
+      "Health": {
+        "Status": "healthy",
+        "FailingStreak": 0,
+        "Log": [
+          {
+            "Start": "2026-10-31T08:00:00.1Z",
+            "End": "2026-10-31T08:00:00.2Z",
+            "ExitCode": 1,
+            "Output": "ok fake-not-a-secret-vault-health-output"
+          }
+        ]
+      }
+    },
+    "Image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ResolvConfPath": "/var/lib/docker/containers/1111111111111111111111111111111111111111111111111111111111111111/resolv.conf",
+    "Name": "/vault",
+    "RestartCount": 0,
+    "Driver": "btrfs",
+    "Platform": "linux",
+    "MountLabel": "",
+    "ProcessLabel": "",
+    "AppArmorProfile": "",
+    "HostConfig": {
+      "Binds": [
+        "/mnt/user/appdata/fake-not-a-secret-vault-bind/data:/data:rw"
+      ],
+      "NetworkMode": "house",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      },
+      "CapAdd": null,
+      "Privileged": false
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/mnt/user/appdata/fake-not-a-secret-vault-mount",
+        "Destination": "/data",
+        "Mode": "rw",
+        "RW": true,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "111111111111",
+      "User": "1000:100",
+      "Env": [
+        "ADMIN_TOKEN=fake-not-a-secret-vault-admin-token",
+        "SSO_CLIENT_SECRET=fake-not-a-secret-vault-oidc-secret",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "Cmd": [
+        "serve",
+        "--token=fake-not-a-secret-vault-cmd"
+      ],
+      "Entrypoint": [
+        "/entrypoint.sh"
+      ],
+      "Image": "example/vault:1.34.3@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "WorkingDir": "/app",
+      "Labels": {
+        "house-infra.stack": "vault",
+        "com.docker.compose.project": "vault",
+        "com.docker.compose.project.config_files": "/mnt/user/appdata/_house-infra/stacks/vault/fake-not-a-secret-compose-path",
+        "org.example.basic-auth": "fake-not-a-secret-label-value"
+      },
+      "Healthcheck": {
+        "Test": [
+          "CMD-SHELL",
+          "curl -fsS -H 'Authorization: fake-not-a-secret-probe' localhost"
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Networks": {
+        "house": {
+          "IPAddress": "172.30.0.1",
+          "Aliases": null
+        }
+      }
+    }
+  },
+  {
+    "Id": "2222222222222222222222222222222222222222222222222222222222222222",
+    "Created": "2026-10-01T12:00:00Z",
+    "Path": "/entrypoint.sh",
+    "Args": [
+      "--password=fake-not-a-secret-indexer-arg"
+    ],
+    "State": {
+      "Status": "exited",
+      "Running": false,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": true,
+      "Dead": false,
+      "Pid": 0,
+      "ExitCode": 137,
+      "Error": "",
+      "StartedAt": "2026-10-31T01:00:00Z",
+      "FinishedAt": "2026-10-31T01:30:00Z"
+    },
+    "Image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ResolvConfPath": "/var/lib/docker/containers/2222222222222222222222222222222222222222222222222222222222222222/resolv.conf",
+    "Name": "/indexer",
+    "RestartCount": 0,
+    "Driver": "btrfs",
+    "Platform": "linux",
+    "MountLabel": "",
+    "ProcessLabel": "",
+    "AppArmorProfile": "",
+    "HostConfig": {
+      "Binds": [
+        "/mnt/user/appdata/fake-not-a-secret-indexer-bind/data:/data:rw"
+      ],
+      "NetworkMode": "house",
+      "RestartPolicy": {
+        "Name": "no",
+        "MaximumRetryCount": 0
+      },
+      "CapAdd": null,
+      "Privileged": false
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/mnt/user/appdata/fake-not-a-secret-indexer-mount",
+        "Destination": "/data",
+        "Mode": "rw",
+        "RW": true,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "222222222222",
+      "User": "1000:100",
+      "Env": [
+        "RESTIC_PASSWORD=fake-not-a-secret-restic-password",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "Cmd": [
+        "serve",
+        "--token=fake-not-a-secret-indexer-cmd"
+      ],
+      "Entrypoint": [
+        "/entrypoint.sh"
+      ],
+      "Image": "example/indexer:2",
+      "WorkingDir": "/app",
+      "Labels": null,
+      "Healthcheck": {
+        "Test": [
+          "CMD-SHELL",
+          "curl -fsS -H 'Authorization: fake-not-a-secret-probe' localhost"
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Networks": {
+        "house": {
+          "IPAddress": "172.30.0.2",
+          "Aliases": null
+        }
+      }
+    }
+  },
+  {
+    "Id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "Created": "2026-10-31T07:00:00Z",
+    "Path": "/entrypoint.sh",
+    "Args": [
+      "--password=fake-not-a-secret-broken-arg"
+    ],
+    "State": {
+      "Status": "created",
+      "Running": false,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 0,
+      "ExitCode": 0,
+      "Error": "OCI runtime create failed: \"mount\" <src> & dst\nline two ü",
+      "StartedAt": "0001-01-01T00:00:00Z",
+      "FinishedAt": "0001-01-01T00:00:00Z",
+      "Health": {
+        "Status": "starting",
+        "FailingStreak": 0,
+        "Log": []
+      }
+    },
+    "Image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ResolvConfPath": "/var/lib/docker/containers/3333333333333333333333333333333333333333333333333333333333333333/resolv.conf",
+    "Name": "/broken",
+    "RestartCount": 3,
+    "Driver": "btrfs",
+    "Platform": "linux",
+    "MountLabel": "",
+    "ProcessLabel": "",
+    "AppArmorProfile": "",
+    "HostConfig": {
+      "Binds": [
+        "/mnt/user/appdata/fake-not-a-secret-broken-bind/data:/data:rw"
+      ],
+      "NetworkMode": "house",
+      "RestartPolicy": {
+        "Name": "",
+        "MaximumRetryCount": 0
+      },
+      "CapAdd": null,
+      "Privileged": false
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/mnt/user/appdata/fake-not-a-secret-broken-mount",
+        "Destination": "/data",
+        "Mode": "rw",
+        "RW": true,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "333333333333",
+      "User": "1000:100",
+      "Env": [
+        "API_KEY=fake-not-a-secret-tv-api-key",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "Cmd": [
+        "serve",
+        "--token=fake-not-a-secret-broken-cmd"
+      ],
+      "Entrypoint": [
+        "/entrypoint.sh"
+      ],
+      "Image": "example/tv:3",
+      "WorkingDir": "/app",
+      "Labels": {
+        "house-infra.stack": "tv",
+        "house-infra.health.ignore": "True "
+      },
+      "Healthcheck": {
+        "Test": [
+          "CMD-SHELL",
+          "curl -fsS -H 'Authorization: fake-not-a-secret-probe' localhost"
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Networks": {
+        "house": {
+          "IPAddress": "172.30.0.3",
+          "Aliases": null
+        }
+      }
+    }
+  },
+  {
+    "Id": "4444444444444444444444444444444444444444444444444444444444444444",
+    "Created": "2026-10-20T10:00:00Z",
+    "Path": "/entrypoint.sh",
+    "Args": [
+      "--password=fake-not-a-secret-chat-bridge-arg"
+    ],
+    "State": {
+      "Status": "restarting",
+      "Running": false,
+      "Paused": false,
+      "Restarting": true,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 0,
+      "ExitCode": 1,
+      "Error": "",
+      "StartedAt": "2026-10-31T07:59:00Z",
+      "FinishedAt": "2026-10-31T07:58:59Z",
+      "Health": {
+        "Status": "unhealthy",
+        "FailingStreak": 5,
+        "Log": [
+          {
+            "Start": "2026-10-31T08:00:00.1Z",
+            "End": "2026-10-31T08:00:00.2Z",
+            "ExitCode": 1,
+            "Output": "Error: fake-not-a-secret-bridge-health-output"
+          }
+        ]
+      }
+    },
+    "Image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ResolvConfPath": "/var/lib/docker/containers/4444444444444444444444444444444444444444444444444444444444444444/resolv.conf",
+    "Name": "/chat-bridge",
+    "RestartCount": 12,
+    "Driver": "btrfs",
+    "Platform": "linux",
+    "MountLabel": "",
+    "ProcessLabel": "",
+    "AppArmorProfile": "",
+    "HostConfig": {
+      "Binds": [
+        "/mnt/user/appdata/fake-not-a-secret-chat-bridge-bind/data:/data:rw"
+      ],
+      "NetworkMode": "house",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      },
+      "CapAdd": null,
+      "Privileged": false
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/mnt/user/appdata/fake-not-a-secret-chat-bridge-mount",
+        "Destination": "/data",
+        "Mode": "rw",
+        "RW": true,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "444444444444",
+      "User": "1000:100",
+      "Env": [
+        "AS_TOKEN=fake-not-a-secret-bridge-as-token",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "Cmd": [
+        "serve",
+        "--token=fake-not-a-secret-chat-bridge-cmd"
+      ],
+      "Entrypoint": [
+        "/entrypoint.sh"
+      ],
+      "Image": "example/bridge:3",
+      "WorkingDir": "/app",
+      "Labels": {
+        "house-infra.stack": ""
+      },
+      "Healthcheck": {
+        "Test": [
+          "CMD-SHELL",
+          "curl -fsS -H 'Authorization: fake-not-a-secret-probe' localhost"
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Networks": {
+        "house": {
+          "IPAddress": "172.30.0.4",
+          "Aliases": null
+        }
+      }
+    }
+  },
+  {
+    "Id": "5555555555555555555555555555555555555555555555555555555555555555",
+    "Created": "2026-10-29T00:00:00Z",
+    "Path": "/entrypoint.sh",
+    "Args": [
+      "--password=fake-not-a-secret-bung-caf-arg"
+    ],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Dead": false,
+      "Pid": 4242,
+      "ExitCode": 0,
+      "Error": "",
+      "StartedAt": "2026-10-29T00:00:00Z",
+      "FinishedAt": "0001-01-01T00:00:00Z"
+    },
+    "Image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "ResolvConfPath": "/var/lib/docker/containers/5555555555555555555555555555555555555555555555555555555555555555/resolv.conf",
+    "Name": "/übung-café",
+    "RestartCount": 0,
+    "Driver": "btrfs",
+    "Platform": "linux",
+    "MountLabel": "",
+    "ProcessLabel": "",
+    "AppArmorProfile": "",
+    "HostConfig": {
+      "Binds": [
+        "/mnt/user/appdata/fake-not-a-secret-bung-caf-bind/data:/data:rw"
+      ],
+      "NetworkMode": "house",
+      "RestartPolicy": {
+        "Name": "always",
+        "MaximumRetryCount": 0
+      },
+      "CapAdd": null,
+      "Privileged": false
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/mnt/user/appdata/fake-not-a-secret-bung-caf-mount",
+        "Destination": "/data",
+        "Mode": "rw",
+        "RW": true,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "555555555555",
+      "User": "1000:100",
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "Cmd": [
+        "serve",
+        "--token=fake-not-a-secret-bung-caf-cmd"
+      ],
+      "Entrypoint": [
+        "/entrypoint.sh"
+      ],
+      "Image": "example/plain:latest",
+      "WorkingDir": "/app",
+      "Labels": {},
+      "Healthcheck": {
+        "Test": [
+          "CMD-SHELL",
+          "curl -fsS -H 'Authorization: fake-not-a-secret-probe' localhost"
+        ]
+      }
+    },
+    "NetworkSettings": {
+      "Networks": {
+        "house": {
+          "IPAddress": "172.30.0.5",
+          "Aliases": null
+        }
+      }
+    }
+  }
+]

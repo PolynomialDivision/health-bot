@@ -1,0 +1,28 @@
+[package]
+name        = "health-bot"
+version     = "0.1.0"
+edition     = "2021"
+
+[[bin]]
+name = "health-bot"
+path = "src/main.rs"
+
+[dependencies]
+anyhow             = "1"
+async-trait        = "0.1"
+base64             = "0.22"
+chrono             = { version = "0.4", features = ["serde"] }
+chrono-tz          = "0.9"
+mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["markdown"] }
+serde              = { version = "1", features = ["derive"] }
+serde_json         = "1"
+ssh2               = "0.9"
+tokio              = { version = "1", features = ["full"] }
+tracing            = "0.1"
+
+[dev-dependencies]
+toml               = "1"
+
+# No panic = "abort" (unlike the other bots): panics are caught on purpose in
+# reading the host's answers (health-collect over SSH), one bad answer costs one round.
+# Its background loops still end the bot on a panic (mxbot_common::supervise).
