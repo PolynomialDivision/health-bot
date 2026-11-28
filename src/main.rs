@@ -113,8 +113,9 @@ async fn main() -> Result<()> {
                             return;
                         }
                     };
+                    let key = mxbot_common::send::SendKey::fresh();
                     if let Err(e) =
-                        mxbot_common::send::send_with_retry(&room, format::markdown(&reply)).await
+                        mxbot_common::send::post(&room, &format::markdown(&reply), &key).await
                     {
                         error!("Answering failed: {e}");
                     }

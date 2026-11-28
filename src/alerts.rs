@@ -77,6 +77,7 @@ pub async fn send_to_room(
         .client
         .get_room(room_id)
         .ok_or_else(|| anyhow::anyhow!("Room {room_id} not joined"))?;
-    mxbot_common::send::send_with_retry(&room, format::markdown(text)).await?;
+    let key = mxbot_common::send::SendKey::fresh();
+    mxbot_common::send::post(&room, &format::markdown(text), &key).await?;
     Ok(())
 }

@@ -1,11 +1,10 @@
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-use mxbot_common::matrix_sdk;
+use mxbot_common::format::{Message, Text};
 
 /// Markdown message rendered to HTML for Matrix clients; the `text` is the plain body, every
 /// single newline a line break. Raw HTML in it (container names, disk labels, log lines) is
-/// shown as text, never rendered.
-pub fn markdown(text: &str) -> RoomMessageEventContent {
-    mxbot_common::format::markdown_with_breaks(text)
+/// shown as text, never rendered. The report is the bot's own Markdown; it notifies nobody.
+pub fn markdown(text: &str) -> Message {
+    Message::markdown_with_breaks(Text::new().trusted_markup(text))
 }
 
 /// Format bytes as a human-readable string (KB/MB/GB/TB).
@@ -54,7 +53,6 @@ pub fn usage_bar(pct: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::events::room::message::MessageType;
 
     #[test]
     fn human_readable_sizes_and_durations() {
@@ -79,13 +77,27 @@ mod tests {
 
     #[test]
     fn markdown_keeps_plain_fallback_and_line_breaks() {
-        let content = markdown("**Disk** ok\nsecond line");
-        let MessageType::Text(text) = content.msgtype else {
-            panic!("expected text");
-        };
-        assert_eq!(text.body, "**Disk** ok\nsecond line");
-        let html = text.formatted.unwrap().body;
+        let content = markdown("**Disk** ok\nsecond line").to_json(None);
+        assert_eq!(content["msgtype"], "m.text");
+        assert_eq!(content["body"], "**Disk** ok\nsecond line");
+        let html = content["formatted_body"].as_str().unwrap();
         assert!(html.contains("<strong>Disk</strong>"));
         assert!(html.contains("<br"));
+    }
+
+    /// What a report or an alert sends.
+    fn sent(text: &str) -> serde_json::Value {
+        markdown(text).to_json(None)
+    }
+
+    #[test]
+    fn what_a_report_sends() {
+        assert_eq!(
+            sent("**Disk** <sdb> ok\n~5 GB of ~3 GB"),
+            serde_json::json!({"msgtype": "m.text", "body": "**Disk** <sdb> ok\n~5 GB of ~3 GB",
+                               "format": "org.matrix.custom.html",
+                               "formatted_body": "<p><strong>Disk</strong> &lt;sdb&gt; ok<br />\n~5 GB of ~3 GB</p>",
+                               "m.mentions": {}})
+        );
     }
 }
