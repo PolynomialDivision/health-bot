@@ -23,6 +23,8 @@ enum Sub {
     Alerts,
     Help,
     Unknown(String),
+    /// A command only admins may run, from someone else.
+    NotAdmin,
 }
 
 /// The `!health` subcommands, in the order of the help. Only in this
@@ -30,15 +32,22 @@ enum Sub {
 const COMMANDS: Commands = Commands::family(
     "health",
     &[
-        Spec::new("", "📋", "summary and score").aliases(&["summary"]),
-        Spec::new("full", "📑", "complete report"),
-        Spec::new("disks", "💽", "SMART and space").aliases(&["disk"]),
-        Spec::new("parity", "🛡️", "parity and drives"),
-        Spec::new("cache", "⚡", "cache pool"),
-        Spec::new("backups", "💾", "backup age").aliases(&["backup"]),
-        Spec::new("docker", "🐳", "containers"),
-        Spec::new("system", "🖥️", "CPU, RAM, uptime"),
-        Spec::new("ups", "🔋", "UPS battery"),
+        // Each of these collects from the server over SSH: admins only.
+        Spec::new("", "📋", "summary and score")
+            .aliases(&["summary"])
+            .admin(),
+        Spec::new("full", "📑", "complete report").admin(),
+        Spec::new("disks", "💽", "SMART and space")
+            .aliases(&["disk"])
+            .admin(),
+        Spec::new("parity", "🛡️", "parity and drives").admin(),
+        Spec::new("cache", "⚡", "cache pool").admin(),
+        Spec::new("backups", "💾", "backup age")
+            .aliases(&["backup"])
+            .admin(),
+        Spec::new("docker", "🐳", "containers").admin(),
+        Spec::new("system", "🖥️", "CPU, RAM, uptime").admin(),
+        Spec::new("ups", "🔋", "UPS battery").admin(),
         Spec::new("alerts", "🔕", "muted alerts"),
         Spec::new("help", "", "this help").aliases(&["?"]).hidden(),
     ],
@@ -46,9 +55,16 @@ const COMMANDS: Commands = Commands::family(
 .case_sensitive()
 .raw_body();
 
-/// The subcommand of a `!health` message; words after it are ignored.
+/// The subcommand of a `!health` message from an admin; words after it are ignored.
+#[cfg(test)]
 fn parse(body: &str) -> Option<Sub> {
-    Some(match COMMANDS.parse(body) {
+    parse_as(body, || true)
+}
+
+/// The subcommand of a `!health` message; `is_admin` is asked for a command only admins may
+/// run.
+fn parse_as(body: &str, is_admin: impl FnOnce() -> bool) -> Option<Sub> {
+    Some(match COMMANDS.parse_as(body, is_admin) {
         Parsed::Run(invocation) => match invocation.spec.name {
             "" => Sub::Summary,
             "full" => Sub::Full,
@@ -63,13 +79,19 @@ fn parse(body: &str) -> Option<Sub> {
             _ => Sub::Help,
         },
         Parsed::Unknown(word) => Sub::Unknown(word.to_owned()),
-        Parsed::Refused(_) | Parsed::NotOurs => return None,
+        Parsed::Refused(_) => Sub::NotAdmin,
+        Parsed::NotOurs => return None,
     })
 }
 
-/// Dispatch a `!health` command, returning the reply text or None.
-pub async fn handle(ctx: &BotContext, _sender: &OwnedUserId, body: &str) -> Result<Option<String>> {
-    let Some(sub) = parse(body) else {
+/// Dispatch a `!health` command from `sender` (`is_admin`), returning the reply text or None.
+pub async fn handle(
+    ctx: &BotContext,
+    _sender: &OwnedUserId,
+    is_admin: bool,
+    body: &str,
+) -> Result<Option<String>> {
+    let Some(sub) = parse_as(body, || is_admin) else {
         return Ok(None);
     };
     match sub {
@@ -88,6 +110,7 @@ pub async fn handle(ctx: &BotContext, _sender: &OwnedUserId, body: &str) -> Resu
             "🤔 I don't know '{}'.\n💡 Try !health help",
             unknown
         ))),
+        Sub::NotAdmin => Ok(Some(mxbot_common::reply::NOT_ADMIN.to_owned())),
     }
 }
 
@@ -250,6 +273,31 @@ mod tests {
         for (body, expected) in corpus {
             assert_eq!(parse(body), expected, "{body:?}");
         }
+    }
+
+    #[test]
+    fn only_admins_make_the_bot_collect_from_the_server() {
+        let anyone = |body: &str| parse_as(body, || false);
+        for body in [
+            "!health",
+            "!health full",
+            "!health disks",
+            "!health parity",
+            "!health cache",
+            "!health backups",
+            "!health docker",
+            "!health system",
+            "!health ups",
+        ] {
+            assert_eq!(anyone(body), Some(Sub::NotAdmin), "{body}");
+        }
+        // what the bot knows already, and the help
+        assert_eq!(anyone("!health alerts"), Some(Sub::Alerts));
+        assert_eq!(anyone("!health help"), Some(Sub::Help));
+        assert_eq!(
+            anyone("!health bogus"),
+            Some(Sub::Unknown("bogus".to_owned()))
+        );
     }
 
     #[test]

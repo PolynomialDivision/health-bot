@@ -100,20 +100,25 @@ async fn main() -> Result<()> {
                 let MessageType::Text(ref text) = ev.content.msgtype else {
                     return;
                 };
-                let reply = match commands::handle(&ctx, &ev.sender, &text.body).await {
-                    Ok(Some(r)) => r,
-                    Ok(None) => return,
-                    Err(e) => {
-                        error!("Command error: {e}");
-                        return;
+                let is_admin = bot.is_admin(&ev.sender);
+                let body = text.body.clone();
+                // In a task of its own: a report collects from the server over SSH, and the
+                // sync loop waits for its handlers.
+                tokio::spawn(async move {
+                    let reply = match commands::handle(&ctx, &ev.sender, is_admin, &body).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return,
+                        Err(e) => {
+                            error!("Command error: {e}");
+                            return;
+                        }
+                    };
+                    if let Err(e) =
+                        mxbot_common::send::send_with_retry(&room, format::markdown(&reply)).await
+                    {
+                        error!("Answering failed: {e}");
                     }
-                };
-
-                if let Err(e) =
-                    mxbot_common::send::send_with_retry(&room, format::markdown(&reply)).await
-                {
-                    error!("Answering failed: {e}");
-                }
+                });
             }
         }
     });
