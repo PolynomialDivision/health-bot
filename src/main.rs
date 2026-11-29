@@ -2,12 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
-    admin::Dispatch,
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
-        Room, RoomState,
-    },
+    dispatch::{Command, Event, InboundBuilder},
     supervise::supervise_ticking,
     Bot,
 };
@@ -32,6 +27,7 @@ use state::State;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("health_bot");
 
     let config: Config =
@@ -83,7 +79,7 @@ async fn main() -> Result<()> {
     };
 
     // ── Command handler ───────────────────────────────────────────────────────
-    install_handler(&bot, &ctx);
+    inbound(&bot, &ctx).start().await?;
 
     // ── Initial sync ──────────────────────────────────────────────────────────
     bot.initial_sync().await;
@@ -101,48 +97,32 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// `!health` commands in any room the bot is in, after the admin console.
-fn install_handler(bot: &Bot, ctx: &BotContext) {
-    bot.client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+/// `!health` commands in any room the bot is in (the admin console runs in the pipeline).
+fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
+    let ctx = ctx.clone();
+    bot.inbound()
+        .commands(commands::COMMANDS)
+        .on_command(move |event: Event, command: Command| {
             let ctx = ctx.clone();
-            let bot = bot.clone();
             async move {
-                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                if bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled {
-                    return;
-                }
-
-                let MessageType::Text(ref text) = ev.content.msgtype else {
-                    return;
-                };
-                let is_admin = bot.is_admin(&ev.sender);
-                let body = text.body.clone();
-                // In a task of its own: a report collects from the server over SSH, and the
-                // sync loop waits for its handlers.
-                tokio::spawn(async move {
-                    let reply = match commands::handle(&ctx, &ev.sender, is_admin, &body).await {
-                        Ok(Some(r)) => r,
-                        Ok(None) => return,
-                        Err(e) => {
-                            error!("Command error: {e}");
-                            return;
-                        }
-                    };
-                    let key = mxbot_common::send::SendKey::fresh();
-                    if let Err(e) =
-                        mxbot_common::send::post(&room, &format::markdown(&reply), &key).await
-                    {
-                        error!("Answering failed: {e}");
+                // A report collects from the server over SSH: it runs in the room's queue, the
+                // sync goes on meanwhile.
+                let reply = match commands::handle(&ctx, commands::sub_of(&command.call)).await {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return,
+                    Err(e) => {
+                        error!("Command error: {e}");
+                        return;
                     }
-                });
+                };
+                let key = mxbot_common::send::SendKey::fresh();
+                if let Err(e) =
+                    mxbot_common::send::post(&event.room, &format::markdown(&reply), &key).await
+                {
+                    error!("Answering failed: {e}");
+                }
             }
-        }
-    });
+        })
 }
 
 #[cfg(test)]

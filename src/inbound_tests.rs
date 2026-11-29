@@ -7,7 +7,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const HOUSE: &str = "!health:example.org";
@@ -19,6 +19,7 @@ const ALICE: &str = "@alice:example.org";
 struct Health {
     server: Homeserver,
     bot: Bot,
+    inbound: mxbot_common::dispatch::Inbound,
     store: std::path::PathBuf,
 }
 
@@ -62,21 +63,26 @@ async fn health_bot() -> Health {
         client: bot.client.clone(),
         providers: Arc::new(Vec::new()),
     };
-    install_handler(&bot, &ctx);
-    Health { server, bot, store }
+    let inbound = inbound(&bot, &ctx).start().await.unwrap();
+    Health {
+        server,
+        bot,
+        inbound,
+        store,
+    }
 }
 
 impl Health {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent, as (room, first line), sorted (the order of one sync's answers is
@@ -225,4 +231,18 @@ async fn what_health_answers_and_what_not() {
             line(ELSEWHERE, NO_ALERTS),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_command_the_server_sends_twice_is_answered_once() {
+    let health = health_bot().await;
+    let asked = || {
+        from(HOUSE, ALICE)
+            .text_msg("!health alerts")
+            .event_id(event_id!("$asked"))
+            .into_raw_sync()
+    };
+    health.deliver(HOUSE, vec![asked()]).await;
+    health.deliver(HOUSE, vec![asked()]).await;
+    assert_eq!(health.sent().await, [line(HOUSE, NO_ALERTS)]);
 }

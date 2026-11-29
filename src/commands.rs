@@ -1,8 +1,9 @@
 use anyhow::Result;
-use matrix_sdk::ruma::OwnedUserId;
+#[cfg(test)]
+use mxbot_common::command::Parsed;
 use mxbot_common::{
-    command::{Commands, Parsed, Spec},
-    matrix_sdk,
+    command::{Commands, Spec},
+    dispatch::Call,
 };
 use tracing::error;
 
@@ -10,7 +11,7 @@ use crate::{context::BotContext, reports};
 
 /// A `!health` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Sub {
+pub enum Sub {
     Summary,
     Full,
     Disks,
@@ -29,7 +30,7 @@ enum Sub {
 
 /// The `!health` subcommands, in the order of the help. Only in this
 /// spelling, and a reply's quoted fallback makes a message no command.
-const COMMANDS: Commands = Commands::family(
+pub const COMMANDS: Commands = Commands::family(
     "health",
     &[
         // Each of these collects from the server over SSH: admins only.
@@ -63,37 +64,43 @@ fn parse(body: &str) -> Option<Sub> {
 
 /// The subcommand of a `!health` message; `is_admin` is asked for a command only admins may
 /// run.
+#[cfg(test)]
 fn parse_as(body: &str, is_admin: impl FnOnce() -> bool) -> Option<Sub> {
     Some(match COMMANDS.parse_as(body, is_admin) {
-        Parsed::Run(invocation) => match invocation.spec.name {
-            "" => Sub::Summary,
-            "full" => Sub::Full,
-            "disks" => Sub::Disks,
-            "parity" => Sub::Parity,
-            "cache" => Sub::Cache,
-            "backups" => Sub::Backups,
-            "docker" => Sub::Docker,
-            "system" => Sub::System,
-            "ups" => Sub::Ups,
-            "alerts" => Sub::Alerts,
-            _ => Sub::Help,
-        },
+        Parsed::Run(invocation) => by_name(invocation.spec.name),
         Parsed::Unknown(word) => Sub::Unknown(word.to_owned()),
         Parsed::Refused(_) => Sub::NotAdmin,
         Parsed::NotOurs => return None,
     })
 }
 
-/// Dispatch a `!health` command from `sender` (`is_admin`), returning the reply text or None.
-pub async fn handle(
-    ctx: &BotContext,
-    _sender: &OwnedUserId,
-    is_admin: bool,
-    body: &str,
-) -> Result<Option<String>> {
-    let Some(sub) = parse_as(body, || is_admin) else {
-        return Ok(None);
-    };
+/// The subcommand the table ([`COMMANDS`], read by the inbound pipeline) found.
+pub fn sub_of(call: &Call) -> Sub {
+    match call {
+        Call::Run { spec, .. } => by_name(spec.name),
+        Call::Unknown(word) => Sub::Unknown(word.clone()),
+        Call::Refused(_) => Sub::NotAdmin,
+    }
+}
+
+fn by_name(name: &str) -> Sub {
+    match name {
+        "" => Sub::Summary,
+        "full" => Sub::Full,
+        "disks" => Sub::Disks,
+        "parity" => Sub::Parity,
+        "cache" => Sub::Cache,
+        "backups" => Sub::Backups,
+        "docker" => Sub::Docker,
+        "system" => Sub::System,
+        "ups" => Sub::Ups,
+        "alerts" => Sub::Alerts,
+        _ => Sub::Help,
+    }
+}
+
+/// Answer a `!health` command: the reply text, or None.
+pub async fn handle(ctx: &BotContext, sub: Sub) -> Result<Option<String>> {
     match sub {
         Sub::Summary => collect_and_format(ctx, reports::summary_report).await,
         Sub::Full => collect_and_format(ctx, reports::full_report).await,
