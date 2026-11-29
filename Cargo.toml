@@ -21,6 +21,8 @@ tokio              = { version = "1", features = ["full"] }
 tracing            = "0.1"
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for what the bot receives.
+mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 toml               = "1"
 
 # No panic = "abort" (unlike the other bots): panics are caught on purpose in

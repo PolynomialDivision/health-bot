@@ -83,7 +83,27 @@ async fn main() -> Result<()> {
     };
 
     // ── Command handler ───────────────────────────────────────────────────────
-    client.add_event_handler({
+    install_handler(&bot, &ctx);
+
+    // ── Initial sync ──────────────────────────────────────────────────────────
+    bot.initial_sync().await;
+    info!("Initial sync complete, health-bot online");
+
+    // ── Background scheduler ──────────────────────────────────────────────────
+    // A round every poll interval (a collection over SSH can take minutes); three missed
+    // rounds make the bot unhealthy.
+    let within = Duration::from_secs(3 * (config.schedule.poll_interval_secs + 300));
+    supervise_ticking("health scheduler", within, |alive| {
+        scheduler::run(ctx, alive)
+    });
+
+    // ── Sync loop ─────────────────────────────────────────────────────────────
+    bot.run().await
+}
+
+/// `!health` commands in any room the bot is in, after the admin console.
+fn install_handler(bot: &Bot, ctx: &BotContext) {
+    bot.client.add_event_handler({
         let ctx = ctx.clone();
         let bot = bot.clone();
         move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
@@ -123,19 +143,7 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    // ── Initial sync ──────────────────────────────────────────────────────────
-    bot.initial_sync().await;
-    info!("Initial sync complete, health-bot online");
-
-    // ── Background scheduler ──────────────────────────────────────────────────
-    // A round every poll interval (a collection over SSH can take minutes); three missed
-    // rounds make the bot unhealthy.
-    let within = Duration::from_secs(3 * (config.schedule.poll_interval_secs + 300));
-    supervise_ticking("health scheduler", within, |alive| {
-        scheduler::run(ctx, alive)
-    });
-
-    // ── Sync loop ─────────────────────────────────────────────────────────────
-    bot.run().await
 }
+
+#[cfg(test)]
+mod inbound_tests;
