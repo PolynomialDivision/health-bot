@@ -127,3 +127,5 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
 
 #[cfg(test)]
 mod inbound_tests;
+#[cfg(test)]
+mod scheduler_tests;

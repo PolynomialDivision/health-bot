@@ -1,0 +1,245 @@
+//! When the scheduled reports go out: the daily report from its time until its day ends, the
+//! weekly summary on its day from midnight, each once, also across a restart and when the bot
+//! was down at its time. Against the mock homeserver, with a provider that answers a fixed
+//! snapshot and the state file as the bot keeps it.
+
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
+
+use chrono::{DateTime, Utc};
+use mxbot_common::{
+    matrix_sdk::ruma::{RoomId, TransactionId},
+    supervise::{self, Alive},
+    testing::{security, Homeserver},
+    Bot,
+};
+use tokio::sync::Mutex;
+
+use crate::{
+    config::Config,
+    context::BotContext,
+    providers::{unraid::types::UnraidSnapshot, Provider, ProviderSnapshot, SnapshotData},
+    scheduler::Polls,
+    state::State,
+};
+
+const HOUSE: &str = "!health:example.org";
+const DAILY: &str = "🩺 **Daily health report**";
+const WEEKLY: &str = "📊 **Weekly Summary: NAS**";
+
+fn utc(at: &str) -> DateTime<Utc> {
+    at.parse().unwrap()
+}
+
+/// The server, always the same healthy answer: nothing to alert about.
+struct Healthy;
+
+#[async_trait::async_trait]
+impl Provider for Healthy {
+    fn name(&self) -> &str {
+        "NAS"
+    }
+
+    async fn snapshot(&self) -> anyhow::Result<ProviderSnapshot> {
+        let snapshot: UnraidSnapshot = serde_json::from_value(serde_json::json!({
+            "taken_at": "2026-11-30T00:00:00Z",
+            "server_name": "NAS",
+            "array": {"state": "started", "num_disks": 0, "parity_errors": 0},
+            "disks": [],
+            "system": {
+                "hostname": "nas", "uptime_secs": 0, "cpu_pct": 0.0,
+                "mem_total_bytes": 0, "mem_used_bytes": 0,
+                "swap_total_bytes": 0, "swap_used_bytes": 0,
+                "load_1m": 0.0, "load_5m": 0.0, "load_15m": 0.0
+            },
+            "docker": [],
+            "backups": [],
+            "health_score": 100,
+            "issues": []
+        }))?;
+        Ok(ProviderSnapshot {
+            provider: "NAS".to_owned(),
+            score: 100,
+            issues: Vec::new(),
+            data: SnapshotData::Unraid(Box::new(snapshot)),
+        })
+    }
+}
+
+/// The state file as the image before this one leaves it: the daily report's date, the
+/// weekly summary's ISO week (no year), the rest as a running bot has it.
+fn state_file(last_daily: &str, last_weekly: u32) -> String {
+    format!(
+        r#"{{"last_alert_sent":{{}},"resolved_since":{{}},"parity_action":null,"last_daily_report":"{last_daily}","last_weekly_report":{last_weekly},"prometheus_failures":0,"parity_syncing":false,"backups_ok":[],"backups_initialized":true}}"#
+    )
+}
+
+/// The bot in its room, its reports at 08:00 and on Mondays, in Berlin.
+struct Bench {
+    server: Homeserver,
+    bot: Bot,
+    store: PathBuf,
+    alive: Alive,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+impl Bench {
+    /// The bot on a store whose state file is `state`.
+    async fn new(state: &str) -> Self {
+        let server = Homeserver::new().await;
+        let store = std::env::temp_dir().join(format!("health-schedule-{}", TransactionId::new()));
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("state.json"), state).unwrap();
+        let bot = server
+            .start_bot(&store, &security("allowed_rooms = \"all\""))
+            .await
+            .unwrap();
+        server.join(&bot, <&RoomId>::try_from(HOUSE).unwrap()).await;
+        server.accept_sends().await;
+        let alive = supervise::report(format!("health scheduler {}", TransactionId::new()));
+        Self {
+            server,
+            bot,
+            store,
+            alive,
+        }
+    }
+
+    /// The bot as it starts: the state read from its file, a scheduler of its own (a restart).
+    async fn start(&self) -> Polls {
+        let config = include_str!("../config.example.toml")
+            .replace("weekly_summary_day = 0", "weekly_summary_day = 1");
+        let config: Config = toml::from_str(&config).unwrap();
+        let state_path = self.store.join("state.json");
+        let ctx = BotContext {
+            config: Arc::new(config),
+            state: Arc::new(Mutex::new(State::load(&state_path).await.unwrap())),
+            state_path,
+            room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
+            alert_room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
+            client: self.bot.client.clone(),
+            providers: Arc::new(vec![Box::new(Healthy) as Box<dyn Provider>]),
+        };
+        Polls::new(ctx)
+    }
+
+    /// One poll at `now`.
+    async fn poll(&self, polls: &mut Polls, now: &str) {
+        polls.round(utc(now), &self.alive).await;
+    }
+
+    /// The first lines of what the bot sent, oldest first.
+    async fn sent(&self) -> Vec<String> {
+        self.server
+            .sent()
+            .await
+            .into_iter()
+            .map(|sent| sent.first_line().to_owned())
+            .collect()
+    }
+
+    /// The weekly summaries the bot sent.
+    async fn weekly(&self) -> Vec<String> {
+        let mut sent = self.sent().await;
+        sent.retain(|line| line == WEEKLY);
+        sent
+    }
+
+    /// What the state file says now.
+    fn saved(&self) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(self.store.join("state.json")).unwrap())
+            .unwrap()
+    }
+
+    /// When the status file says the next report is due.
+    fn next_due(&self) -> Option<SystemTime> {
+        supervise::snapshot()
+            .into_iter()
+            .find(|task| task.name == self.alive.name())
+            .unwrap()
+            .next_due
+    }
+}
+
+fn at(time: &str) -> Option<SystemTime> {
+    Some(SystemTime::from(utc(time)))
+}
+
+#[tokio::test]
+async fn the_daily_report_goes_out_at_its_time_once_also_across_a_restart() {
+    // Tuesday 1 December 2026; Berlin is UTC+1.
+    let bench = Bench::new(&state_file("2026-11-30", 49)).await;
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-12-01T06:59:00Z").await;
+    assert!(bench.sent().await.is_empty());
+    assert_eq!(bench.next_due(), at("2026-12-01T07:00:00Z"));
+    bench.poll(&mut polls, "2026-12-01T07:00:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    assert_eq!(bench.next_due(), at("2026-12-02T07:00:00Z"));
+    bench.poll(&mut polls, "2026-12-01T07:01:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    assert_eq!(bench.saved()["last_daily_report"], "2026-12-01");
+    assert_eq!(bench.saved()["last_weekly_report"], 49);
+    // A restart later that morning: nothing again.
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-12-01T07:05:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    assert_eq!(bench.next_due(), at("2026-12-02T07:00:00Z"));
+}
+
+/// The plan's acceptance: a report whose time fell while the bot was down comes on catch-up
+/// within its window (that day), once; a day the bot was down throughout is not made up.
+#[tokio::test]
+async fn a_daily_report_whose_time_passed_while_the_bot_was_down_comes_on_catch_up_once() {
+    let bench = Bench::new(&state_file("2026-11-30", 49)).await;
+    // Down over 08:00, up at 15:30.
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-12-01T14:30:00Z").await;
+    bench.poll(&mut polls, "2026-12-01T14:31:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-12-01T14:35:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    // Down all of 2 December, up at 00:30 on the 3rd: the 2nd's is over, the 3rd's not yet.
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-12-02T23:30:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY]);
+    assert_eq!(bench.next_due(), at("2026-12-03T07:00:00Z"));
+    bench.poll(&mut polls, "2026-12-03T07:30:00Z").await;
+    assert_eq!(bench.sent().await, [DAILY, DAILY]);
+    assert_eq!(bench.saved()["last_daily_report"], "2026-12-03");
+}
+
+#[tokio::test]
+async fn the_weekly_summary_comes_on_its_day_from_midnight_once_and_that_day_only() {
+    // Monday 30 November 2026 is in ISO week 49 (the daily reports go on, not counted here).
+    let bench = Bench::new(&state_file("2026-11-29", 48)).await;
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-29T22:59:00Z").await;
+    assert!(bench.weekly().await.is_empty());
+    bench.poll(&mut polls, "2026-11-29T23:00:00Z").await;
+    bench.poll(&mut polls, "2026-11-29T23:01:00Z").await;
+    assert_eq!(bench.weekly().await, [WEEKLY]);
+    assert_eq!(bench.saved()["last_weekly_report"], 49);
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-30T12:00:00Z").await;
+    assert_eq!(bench.weekly().await, [WEEKLY]);
+
+    // Down from Sunday until 23:30 on Monday: caught up, once.
+    let late = Bench::new(&state_file("2026-11-29", 48)).await;
+    let mut polls = late.start().await;
+    late.poll(&mut polls, "2026-11-30T22:30:00Z").await;
+    late.poll(&mut polls, "2026-11-30T22:31:00Z").await;
+    assert_eq!(late.weekly().await, [WEEKLY]);
+
+    // Down until Tuesday: that week's summary is not made up.
+    let missed = Bench::new(&state_file("2026-11-29", 48)).await;
+    let mut polls = missed.start().await;
+    missed.poll(&mut polls, "2026-11-30T23:00:00Z").await;
+    assert!(missed.weekly().await.is_empty());
+    assert_eq!(missed.saved()["last_weekly_report"], 48);
+}

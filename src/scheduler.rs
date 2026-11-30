@@ -17,20 +17,38 @@ pub async fn run(ctx: BotContext, alive: Alive) {
     alive.expect_every(std::time::Duration::from_secs(
         ctx.config.schedule.poll_interval_secs,
     ));
+    let mut polls = Polls::new(ctx.clone());
     loop {
         alive.tick();
-        match tick(&ctx).await {
-            Ok(round) => round.report(&alive),
+        polls.round(chrono::Utc::now(), &alive).await;
+        tokio::time::sleep(tokio::time::Duration::from_secs(
+            ctx.config.schedule.poll_interval_secs,
+        ))
+        .await;
+    }
+}
+
+/// The polls of the scheduler, one round at a time (`now`: when it runs).
+pub(crate) struct Polls {
+    ctx: BotContext,
+}
+
+impl Polls {
+    pub(crate) fn new(ctx: BotContext) -> Self {
+        Self { ctx }
+    }
+
+    /// One poll at `now`, reported to `alive` for the status file.
+    pub(crate) async fn round(&mut self, now: chrono::DateTime<chrono::Utc>, alive: &Alive) {
+        let ctx = &self.ctx;
+        match tick(ctx, now).await {
+            Ok(round) => round.report(alive),
             Err(e) => {
                 error!("Scheduler error: {e}");
                 alive.failed(format!("scheduler error: {e:#}"));
             }
         }
-        report_daily_due(&ctx, &alive).await;
-        tokio::time::sleep(tokio::time::Duration::from_secs(
-            ctx.config.schedule.poll_interval_secs,
-        ))
-        .await;
+        report_daily_due(ctx, alive, now).await;
     }
 }
 
@@ -93,9 +111,9 @@ impl Round {
 
 /// The daily report's next due time for the status file: today's time until it is out,
 /// then tomorrow's.
-async fn report_daily_due(ctx: &BotContext, alive: &Alive) {
+async fn report_daily_due(ctx: &BotContext, alive: &Alive, now: chrono::DateTime<chrono::Utc>) {
     let schedule = &ctx.config.schedule;
-    let local = chrono::Utc::now().with_timezone(&schedule.timezone);
+    let local = now.with_timezone(&schedule.timezone);
     let last = ctx.state.lock().await.last_daily_report;
     let next = next_daily(local.naive_local(), schedule.daily_report_time, last);
     let due = schedule
@@ -117,7 +135,7 @@ fn next_daily(now: NaiveDateTime, at: TimeOfDay, last: Option<NaiveDate>) -> Nai
     }
 }
 
-async fn tick(ctx: &BotContext) -> anyhow::Result<Round> {
+async fn tick(ctx: &BotContext, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Round> {
     let provider = match ctx.providers.first() {
         Some(p) => p,
         None => return Ok(Round::Idle),
@@ -178,12 +196,12 @@ async fn tick(ctx: &BotContext) -> anyhow::Result<Round> {
     notify_backup_events(ctx, unraid).await;
 
     // Scheduled daily report
-    if !maybe_daily_report(ctx, unraid).await? {
+    if !maybe_daily_report(ctx, unraid, now).await? {
         round.problem("daily report not sent");
     }
 
     // Weekly summary
-    if !maybe_weekly_report(ctx, unraid).await? {
+    if !maybe_weekly_report(ctx, unraid, now).await? {
         round.problem("weekly summary not sent");
     }
 
@@ -234,9 +252,10 @@ fn weekly_due(now: NaiveDateTime, day: Weekday, last: Option<u32>) -> bool {
 async fn maybe_daily_report(
     ctx: &BotContext,
     unraid: &crate::providers::unraid::types::UnraidSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<bool> {
     let schedule = &ctx.config.schedule;
-    let local = chrono::Utc::now().with_timezone(&schedule.timezone);
+    let local = now.with_timezone(&schedule.timezone);
     let last = ctx.state.lock().await.last_daily_report;
     if !daily_due(local.naive_local(), schedule.daily_report_time, last) {
         return Ok(true);
@@ -261,9 +280,10 @@ async fn maybe_daily_report(
 async fn maybe_weekly_report(
     ctx: &BotContext,
     unraid: &crate::providers::unraid::types::UnraidSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<bool> {
     let schedule = &ctx.config.schedule;
-    let local = chrono::Utc::now().with_timezone(&schedule.timezone);
+    let local = now.with_timezone(&schedule.timezone);
     let last = ctx.state.lock().await.last_weekly_report;
     if !weekly_due(local.naive_local(), schedule.weekly_summary_day, last) {
         return Ok(true);
