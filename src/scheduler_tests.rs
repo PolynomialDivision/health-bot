@@ -111,6 +111,11 @@ impl Bench {
 
     /// The bot as it starts: the state read from its file, a scheduler of its own (a restart).
     async fn start(&self) -> Polls {
+        self.start_with(Healthy).await
+    }
+
+    /// [`Bench::start`] watching `provider`.
+    async fn start_with(&self, provider: impl Provider + 'static) -> Polls {
         let config = include_str!("../config.example.toml")
             .replace("weekly_summary_day = 0", "weekly_summary_day = 1");
         let config: Config = toml::from_str(&config).unwrap();
@@ -123,7 +128,7 @@ impl Bench {
             room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             alert_room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             client: self.bot.client.clone(),
-            providers: Arc::new(vec![Box::new(Healthy) as Box<dyn Provider>]),
+            providers: Arc::new(vec![Box::new(provider) as Box<dyn Provider>]),
         };
         Polls::new(ctx)
     }
@@ -163,6 +168,23 @@ impl Bench {
             .find(|task| task.name == self.alive.name())
             .unwrap()
             .next_due
+    }
+}
+
+/// [`Healthy`] while the flag is clear; while it is set, no snapshot (SSH unreachable).
+struct Flaky(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl Provider for Flaky {
+    fn name(&self) -> &str {
+        "NAS"
+    }
+
+    async fn snapshot(&self) -> anyhow::Result<ProviderSnapshot> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("connection refused");
+        }
+        Healthy.snapshot().await
     }
 }
 
@@ -243,4 +265,33 @@ async fn the_weekly_summary_comes_on_its_day_from_midnight_once_and_that_day_onl
     missed.poll(&mut polls, "2026-11-30T23:00:00Z").await;
     assert!(missed.weekly().await.is_empty());
     assert_eq!(missed.saved()["last_weekly_report"], 48);
+}
+
+/// Without a snapshot (the host unreachable) the daily report cannot be made, and that is a
+/// fault, not a plan: its slot stays due in the status file (BotScheduledPostMissed after half
+/// an hour, as with the image before the shared schedule), the round says why (the snapshot);
+/// the first poll with a snapshot that day sends it, once.
+#[tokio::test]
+async fn without_a_snapshot_the_daily_report_stays_due_until_one_comes() {
+    let bench = Bench::new(&state_file("2026-11-30", 49)).await;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut polls = bench.start_with(Flaky(down.clone())).await;
+    let dailies = |sent: Vec<String>| sent.into_iter().filter(|line| line == DAILY).count();
+    bench.poll(&mut polls, "2026-12-01T07:00:00Z").await;
+    bench.poll(&mut polls, "2026-12-01T07:40:00Z").await;
+    assert_eq!(dailies(bench.sent().await), 0);
+    assert_eq!(bench.next_due(), at("2026-12-01T07:00:00Z"));
+    let task = supervise::snapshot()
+        .into_iter()
+        .find(|task| task.name == bench.alive.name())
+        .unwrap();
+    let reason = task.last_err_reason.unwrap();
+    assert!(reason.starts_with("snapshot collection failed"), "{reason}");
+    assert!(!reason.contains("daily report"), "{reason}");
+    // The host answers again: the report goes out, once; tomorrow's is due.
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    bench.poll(&mut polls, "2026-12-01T07:45:00Z").await;
+    bench.poll(&mut polls, "2026-12-01T07:50:00Z").await;
+    assert_eq!(dailies(bench.sent().await), 1);
+    assert_eq!(bench.next_due(), at("2026-12-02T07:00:00Z"));
 }

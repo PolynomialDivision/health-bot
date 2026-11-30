@@ -102,13 +102,14 @@ impl Polls {
         let local = now.with_timezone(&ctx.zone.tz());
         let mut daily = |_: Slot| send_daily(ctx, unraid, local);
         let polled = self.daily.poll(&ledger, now, &mut daily).await;
-        if let Some((_, Outcome::RetryIn(_))) = polled.ran {
+        // without a snapshot the round already says why
+        if let (Some(_), Some((_, Outcome::RetryIn(_)))) = (unraid, &polled.ran) {
             round.problem("daily report not sent");
         }
         alive.next_due(polled.due.map(SystemTime::from));
         let mut weekly = |_: Slot| send_weekly(ctx, unraid);
         let polled = self.weekly.poll(&ledger, now, &mut weekly).await;
-        if let Some((_, Outcome::RetryIn(_))) = polled.ran {
+        if let (Some(_), Some((_, Outcome::RetryIn(_)))) = (unraid, &polled.ran) {
             round.problem("weekly summary not sent");
         }
         if let Some(error) = ledger.unsaved() {
@@ -319,14 +320,15 @@ fn unread_smart(unread_disks: &[String], code: &str) -> bool {
 }
 
 /// Send the daily report (its header with the time `local`) from the poll's snapshot; without
-/// one, it waits for the next poll.
+/// one, it is tried again at the next poll and stays due (no snapshot is a fault, not a plan:
+/// the status file shows it as late).
 async fn send_daily(
     ctx: &BotContext,
     unraid: Option<&UnraidSnapshot>,
     local: DateTime<Tz>,
 ) -> Outcome {
     let Some(unraid) = unraid else {
-        return Outcome::NothingYet(NEXT_POLL);
+        return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing daily health report");
     let report = reports::daily_report(unraid, &local);
@@ -340,10 +342,11 @@ async fn send_daily(
     }
 }
 
-/// Send the weekly summary from the poll's snapshot; without one, it waits for the next poll.
+/// Send the weekly summary from the poll's snapshot; without one, it is tried again at the
+/// next poll ([`send_daily`]).
 async fn send_weekly(ctx: &BotContext, unraid: Option<&UnraidSnapshot>) -> Outcome {
     let Some(unraid) = unraid else {
-        return Outcome::NothingYet(NEXT_POLL);
+        return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing weekly health summary");
     let report = format_weekly(unraid);
