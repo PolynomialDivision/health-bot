@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::Weekday;
-use chrono_tz::Tz;
 use serde::{Deserialize, Deserializer};
 
+use mxbot_common::clock::Zone;
 pub use mxbot_common::config::{MatrixConfig, SecurityConfig, TimeOfDay};
 
 #[derive(Deserialize)]
@@ -137,9 +137,10 @@ pub struct ScheduleConfig {
         deserialize_with = "weekday_from_sunday"
     )]
     pub weekly_summary_day: Weekday,
-    /// IANA timezone (e.g. "Europe/Berlin").
-    #[serde(default = "default_timezone", deserialize_with = "timezone_name")]
-    pub timezone: Tz,
+    /// IANA timezone (e.g. "Europe/Berlin"); without it `TZ`, else Europe/Berlin
+    /// (`mxbot_common::clock::Zone::or_env`). An unknown name is refused.
+    #[serde(default)]
+    pub timezone: Option<Zone>,
     /// How often to poll Unraid for alert detection (seconds, at least 1).
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
@@ -147,9 +148,6 @@ pub struct ScheduleConfig {
 
 fn default_weekly_day() -> Weekday {
     Weekday::Sun
-}
-fn default_timezone() -> Tz {
-    chrono_tz::UTC
 }
 fn default_poll_interval() -> u64 {
     60
@@ -175,14 +173,6 @@ fn weekday_from_sunday<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Wee
                 "invalid weekly_summary_day {day} (expected 0 = Sunday … 6 = Saturday)"
             ))
         })
-}
-
-/// An IANA timezone name, refused when unknown (instead of a silent UTC).
-fn timezone_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Tz, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    name.trim()
-        .parse()
-        .map_err(|_| serde::de::Error::custom(format!("unknown timezone {name:?}")))
 }
 
 #[derive(Deserialize, Clone)]
@@ -312,7 +302,7 @@ mod tests {
         let s = &config.schedule;
         assert_eq!(s.daily_report_time, TimeOfDay::new(8, 0));
         assert_eq!(s.weekly_summary_day, Weekday::Mon);
-        assert_eq!(s.timezone, chrono_tz::Europe::Berlin);
+        assert_eq!(s.timezone, Some(Zone::DEFAULT));
         assert_eq!(config.backups.len(), 1);
 
         let example: Config = toml::from_str(EXAMPLE).unwrap();
@@ -326,7 +316,8 @@ mod tests {
             .unwrap()
             .schedule;
         assert_eq!(s.weekly_summary_day, Weekday::Sun);
-        assert_eq!(s.timezone, chrono_tz::UTC);
+        // no key: the fleet's rule decides at the start (TZ, else Berlin)
+        assert_eq!(s.timezone, None);
         assert_eq!(s.poll_interval_secs, 60);
         let day = |d: &str| {
             with_schedule(&format!(

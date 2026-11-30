@@ -71,7 +71,7 @@ timeout_secs = 30
 [schedule]
 daily_report_time  = "08:00"   # HH:MM in the timezone below
 weekly_summary_day = 0         # 0=Sunday, 1=Monday … 6=Saturday
-timezone           = "Europe/Berlin"
+timezone           = "Europe/Berlin"   # without it: the TZ variable, else Europe/Berlin
 poll_interval_secs = 60        # How often to check for alerts (seconds)
 
 # ── Alert thresholds ──────────────────────────────────────────────────────────

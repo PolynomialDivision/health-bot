@@ -33,6 +33,8 @@ async fn main() -> Result<()> {
     let config: Config =
         mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
     config.validate().context("Config validation failed")?;
+    let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone)?;
+    info!(timezone = %zone, "Reports in this zone");
     let config = Arc::new(config);
 
     let store_path = mxbot_common::config::store_path_from_env();
@@ -72,6 +74,7 @@ async fn main() -> Result<()> {
         config: Arc::clone(&config),
         state,
         state_path,
+        zone,
         room_id: room_id.clone(),
         alert_room_id,
         client: client.clone(),

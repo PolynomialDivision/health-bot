@@ -119,6 +119,7 @@ impl Bench {
             config: Arc::new(config),
             state: Arc::new(Mutex::new(State::load(&state_path).await.unwrap())),
             state_path,
+            zone: mxbot_common::clock::Zone::DEFAULT,
             room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             alert_room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             client: self.bot.client.clone(),

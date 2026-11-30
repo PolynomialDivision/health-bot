@@ -80,7 +80,10 @@ pub fn summary_report(snap: &UnraidSnapshot) -> String {
 
 /// Daily report: full report with timestamp.
 /// The daily report, headed by the local time it was made at.
-pub fn daily_report(snap: &UnraidSnapshot, now: &chrono::DateTime<chrono_tz::Tz>) -> String {
+pub fn daily_report(
+    snap: &UnraidSnapshot,
+    now: &chrono::DateTime<mxbot_common::clock::Tz>,
+) -> String {
     let ts = now.format("%Y-%m-%d %H:%M %Z");
     format!(
         "🩺 **Daily health report**\n🕒 {ts}\n\n{}",

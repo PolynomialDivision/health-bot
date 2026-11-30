@@ -1,5 +1,11 @@
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday};
-use mxbot_common::supervise::Alive;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Datelike, Utc};
+use mxbot_common::{
+    clock::Tz,
+    schedule::{Delivery, Job, Ledger, Outcome, Rule, Runner, Slot},
+    supervise::Alive,
+};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -7,9 +13,19 @@ use crate::{
     config::TimeOfDay,
     context::BotContext,
     prometheus,
-    providers::unraid::types::{HealthIssue, IssueLevel},
+    providers::{
+        unraid::types::{HealthIssue, IssueLevel, UnraidSnapshot},
+        ProviderSnapshot,
+    },
     reports,
 };
+
+/// The daily report's job, and its entry in the state file (`last_daily_report`).
+const DAILY: &str = "daily report";
+/// The weekly summary's job (`last_weekly_report`).
+const WEEKLY: &str = "weekly summary";
+/// A report not sent (or no snapshot to make it from) is looked at again at the next poll.
+const NEXT_POLL: Duration = Duration::from_secs(1);
 
 /// Background scheduler: polls Unraid, processes alerts, fires scheduled reports.
 pub async fn run(ctx: BotContext, alive: Alive) {
@@ -20,7 +36,7 @@ pub async fn run(ctx: BotContext, alive: Alive) {
     let mut polls = Polls::new(ctx.clone());
     loop {
         alive.tick();
-        polls.round(chrono::Utc::now(), &alive).await;
+        polls.round(Utc::now(), &alive).await;
         tokio::time::sleep(tokio::time::Duration::from_secs(
             ctx.config.schedule.poll_interval_secs,
         ))
@@ -28,27 +44,128 @@ pub async fn run(ctx: BotContext, alive: Alive) {
     }
 }
 
-/// The polls of the scheduler, one round at a time (`now`: when it runs).
+/// The polls of the scheduler, one round at a time (`now`: when it runs), and the two reports
+/// as jobs of the shared schedule the polls feed: each runs in the first poll that finds it
+/// due, with that poll's snapshot.
 pub(crate) struct Polls {
     ctx: BotContext,
+    daily: Runner,
+    weekly: Runner,
 }
 
 impl Polls {
     pub(crate) fn new(ctx: BotContext) -> Self {
-        Self { ctx }
+        let schedule = &ctx.config.schedule;
+        let (zone, at, day) = (
+            ctx.zone,
+            schedule.daily_report_time,
+            schedule.weekly_summary_day,
+        );
+        // From its time on, once a day: a poll that misses the minute (a slow snapshot, a
+        // failed one, a restart, a skipped DST hour) still sends it later that day.
+        let daily = Job::new(
+            DAILY,
+            zone,
+            Delivery::AtLeastOnce,
+            Duration::ZERO,
+            move || Some(Rule::daily(at)),
+        )
+        .until_day_end();
+        // On its weekday from midnight on, once a week.
+        let weekly = Job::new(
+            WEEKLY,
+            zone,
+            Delivery::AtLeastOnce,
+            Duration::ZERO,
+            move || {
+                Some(Rule::Weekly {
+                    day,
+                    at: TimeOfDay::new(0, 0),
+                })
+            },
+        )
+        .until_day_end();
+        Self {
+            ctx,
+            daily: Runner::new(daily),
+            weekly: Runner::new(weekly),
+        }
     }
 
-    /// One poll at `now`, reported to `alive` for the status file.
-    pub(crate) async fn round(&mut self, now: chrono::DateTime<chrono::Utc>, alive: &Alive) {
+    /// One poll at `now`, reported to `alive` for the status file: the round's outcome and
+    /// when the daily report is due next.
+    pub(crate) async fn round(&mut self, now: DateTime<Utc>, alive: &Alive) {
         let ctx = &self.ctx;
-        match tick(ctx, now).await {
-            Ok(round) => round.report(alive),
-            Err(e) => {
-                error!("Scheduler error: {e}");
-                alive.failed(format!("scheduler error: {e:#}"));
-            }
+        let (mut round, snapshot) = tick(ctx).await;
+        let unraid = snapshot.as_ref().and_then(|s| s.data.as_unraid());
+        let ledger = Reports::new(ctx);
+        let local = now.with_timezone(&ctx.zone.tz());
+        let mut daily = |_: Slot| send_daily(ctx, unraid, local);
+        let polled = self.daily.poll(&ledger, now, &mut daily).await;
+        if let Some((_, Outcome::RetryIn(_))) = polled.ran {
+            round.problem("daily report not sent");
         }
-        report_daily_due(ctx, alive, now).await;
+        alive.next_due(polled.due.map(SystemTime::from));
+        let mut weekly = |_: Slot| send_weekly(ctx, unraid);
+        let polled = self.weekly.poll(&ledger, now, &mut weekly).await;
+        if let Some((_, Outcome::RetryIn(_))) = polled.ran {
+            round.problem("weekly summary not sent");
+        }
+        if let Some(error) = ledger.unsaved() {
+            round.problem(format!("state not saved: {error}"));
+        }
+        round.report(alive);
+    }
+}
+
+/// Which report went out when: the state file's `last_daily_report` (the date) and
+/// `last_weekly_report` (the ISO week, without its year), as before.
+struct Reports<'a> {
+    ctx: &'a BotContext,
+    /// Why recording a report failed (it counts as sent in this process all the same).
+    unsaved: std::sync::Mutex<Option<String>>,
+}
+
+impl<'a> Reports<'a> {
+    fn new(ctx: &'a BotContext) -> Self {
+        Self {
+            ctx,
+            unsaved: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn unsaved(&self) -> Option<String> {
+        self.unsaved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+impl Ledger for Reports<'_> {
+    async fn is_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<bool> {
+        let state = self.ctx.state.lock().await;
+        let date = slot.local.date();
+        Ok(if entry == DAILY {
+            state.last_daily_report == Some(date)
+        } else {
+            state.last_weekly_report == Some(date.iso_week().week())
+        })
+    }
+
+    async fn mark_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<()> {
+        let mut state = self.ctx.state.lock().await;
+        let date = slot.local.date();
+        if entry == DAILY {
+            state.last_daily_report = Some(date);
+        } else {
+            state.last_weekly_report = Some(date.iso_week().week());
+        }
+        let saved = state.save(&self.ctx.state_path).await;
+        if let Err(error) = &saved {
+            *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{error:#}"));
+        }
+        saved
     }
 }
 
@@ -109,36 +226,12 @@ impl Round {
     }
 }
 
-/// The daily report's next due time for the status file: today's time until it is out,
-/// then tomorrow's.
-async fn report_daily_due(ctx: &BotContext, alive: &Alive, now: chrono::DateTime<chrono::Utc>) {
-    let schedule = &ctx.config.schedule;
-    let local = now.with_timezone(&schedule.timezone);
-    let last = ctx.state.lock().await.last_daily_report;
-    let next = next_daily(local.naive_local(), schedule.daily_report_time, last);
-    let due = schedule
-        .timezone
-        .from_local_datetime(&next)
-        .earliest()
-        .map(|at| std::time::SystemTime::from(at.with_timezone(&chrono::Utc)));
-    alive.next_due(due);
-}
-
-/// When the daily report is due next (local time): today at its time unless it went out
-/// today (also when that time has passed: it is still due), else tomorrow.
-fn next_daily(now: NaiveDateTime, at: TimeOfDay, last: Option<NaiveDate>) -> NaiveDateTime {
-    let fire = NaiveTime::from_hms_opt(at.hour, at.minute, 0).expect("TimeOfDay is valid");
-    if last == Some(now.date()) {
-        (now.date() + chrono::Days::new(1)).and_time(fire)
-    } else {
-        now.date().and_time(fire)
-    }
-}
-
-async fn tick(ctx: &BotContext, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Round> {
+/// One poll of the host and Prometheus: alerts, parity and backup events. Returns how it went
+/// and the snapshot, if one was taken (the reports are made from it).
+async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
     let provider = match ctx.providers.first() {
         Some(p) => p,
-        None => return Ok(Round::Idle),
+        None => return (Round::Idle, None),
     };
 
     let (prom_issues, prom_seen) = prometheus_issues(ctx).await;
@@ -163,12 +256,12 @@ async fn tick(ctx: &BotContext, now: chrono::DateTime<chrono::Utc>) -> anyhow::R
             issues.extend(prom_issues);
             alerts::process_alerts(ctx, &issues, &ctx.config.unraid.name, &host_unknown).await;
             round.problem(format!("snapshot collection failed: {e:#}"));
-            return Ok(round);
+            return (round, None);
         }
     };
 
     let Some(unraid) = snap.data.as_unraid() else {
-        return Ok(Round::Idle);
+        return (Round::Idle, None);
     };
 
     // Process alerts (dedup inside), the firing Prometheus alerts with them: one call, because
@@ -195,17 +288,7 @@ async fn tick(ctx: &BotContext, now: chrono::DateTime<chrono::Utc>) -> anyhow::R
     notify_parity_events(ctx, unraid).await;
     notify_backup_events(ctx, unraid).await;
 
-    // Scheduled daily report
-    if !maybe_daily_report(ctx, unraid, now).await? {
-        round.problem("daily report not sent");
-    }
-
-    // Weekly summary
-    if !maybe_weekly_report(ctx, unraid, now).await? {
-        round.problem("weekly summary not sent");
-    }
-
-    Ok(round)
+    (round, Some(snap))
 }
 
 const SSH_UNAVAILABLE: &str = "ssh_unavailable";
@@ -235,72 +318,42 @@ fn unread_smart(unread_disks: &[String], code: &str) -> bool {
     }
 }
 
-/// Whether the daily report is due at `now`: from its time on, once a day. A tick that misses
-/// the exact minute (a slow snapshot, a failed one, a restart, a skipped DST hour) still sends
-/// it later that day.
-fn daily_due(now: NaiveDateTime, at: TimeOfDay, last: Option<NaiveDate>) -> bool {
-    let fire = NaiveTime::from_hms_opt(at.hour, at.minute, 0).expect("TimeOfDay is valid");
-    now.time() >= fire && last != Some(now.date())
-}
-
-/// Whether the weekly summary is due at `now`: on its weekday from midnight on, once a week.
-fn weekly_due(now: NaiveDateTime, day: Weekday, last: Option<u32>) -> bool {
-    now.weekday() == day && last != Some(now.iso_week().week())
-}
-
-/// Sends the daily report when due; `false` when it was due and could not be sent.
-async fn maybe_daily_report(
+/// Send the daily report (its header with the time `local`) from the poll's snapshot; without
+/// one, it waits for the next poll.
+async fn send_daily(
     ctx: &BotContext,
-    unraid: &crate::providers::unraid::types::UnraidSnapshot,
-    now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<bool> {
-    let schedule = &ctx.config.schedule;
-    let local = now.with_timezone(&schedule.timezone);
-    let last = ctx.state.lock().await.last_daily_report;
-    if !daily_due(local.naive_local(), schedule.daily_report_time, last) {
-        return Ok(true);
-    }
-
+    unraid: Option<&UnraidSnapshot>,
+    local: DateTime<Tz>,
+) -> Outcome {
+    let Some(unraid) = unraid else {
+        return Outcome::NothingYet(NEXT_POLL);
+    };
     info!("Firing daily health report");
     let report = reports::daily_report(unraid, &local);
-    // Recorded only once it is out: a failed send is tried again on the next tick.
-    if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, &report).await {
-        error!("Failed to send the daily report: {e}");
-        return Ok(false);
+    // Recorded only once it is out: a failed send is tried again at the next poll.
+    match alerts::send_to_room(ctx, &ctx.room_id, &report).await {
+        Ok(()) => Outcome::Done,
+        Err(e) => {
+            error!("Failed to send the daily report: {e}");
+            Outcome::RetryIn(NEXT_POLL)
+        }
     }
-
-    let mut state = ctx.state.lock().await;
-    state.last_daily_report = Some(local.date_naive());
-    state.save(&ctx.state_path).await?;
-
-    Ok(true)
 }
 
-/// Sends the weekly summary when due; `false` when it was due and could not be sent.
-async fn maybe_weekly_report(
-    ctx: &BotContext,
-    unraid: &crate::providers::unraid::types::UnraidSnapshot,
-    now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<bool> {
-    let schedule = &ctx.config.schedule;
-    let local = now.with_timezone(&schedule.timezone);
-    let last = ctx.state.lock().await.last_weekly_report;
-    if !weekly_due(local.naive_local(), schedule.weekly_summary_day, last) {
-        return Ok(true);
-    }
-
+/// Send the weekly summary from the poll's snapshot; without one, it waits for the next poll.
+async fn send_weekly(ctx: &BotContext, unraid: Option<&UnraidSnapshot>) -> Outcome {
+    let Some(unraid) = unraid else {
+        return Outcome::NothingYet(NEXT_POLL);
+    };
     info!("Firing weekly health summary");
     let report = format_weekly(unraid);
-    if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, &report).await {
-        error!("Failed to send the weekly summary: {e}");
-        return Ok(false);
+    match alerts::send_to_room(ctx, &ctx.room_id, &report).await {
+        Ok(()) => Outcome::Done,
+        Err(e) => {
+            error!("Failed to send the weekly summary: {e}");
+            Outcome::RetryIn(NEXT_POLL)
+        }
     }
-
-    let mut state = ctx.state.lock().await;
-    state.last_weekly_report = Some(local.iso_week().week());
-    state.save(&ctx.state_path).await?;
-
-    Ok(true)
 }
 
 fn format_weekly(unraid: &crate::providers::unraid::types::UnraidSnapshot) -> String {
@@ -483,43 +536,6 @@ mod tests {
         assert!(issue.message.contains("connection refused"));
     }
 
-    fn at(date: &str, time: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M").unwrap()
-    }
-
-    #[test]
-    fn daily_report_is_due_from_its_time_once_a_day() {
-        let eight = TimeOfDay::new(8, 0);
-        let yesterday = NaiveDate::from_ymd_opt(2026, 10, 21);
-        let today = NaiveDate::from_ymd_opt(2026, 10, 22);
-        assert!(!daily_due(at("2026-10-22", "07:59"), eight, yesterday));
-        assert!(daily_due(at("2026-10-22", "08:00"), eight, yesterday));
-        // a tick that skipped 08:00 (slow snapshot, restart) still sends it
-        assert!(daily_due(at("2026-10-22", "08:01"), eight, yesterday));
-        assert!(daily_due(at("2026-10-22", "15:30"), eight, None));
-        assert!(!daily_due(at("2026-10-22", "08:01"), eight, today));
-    }
-
-    #[test]
-    fn the_daily_report_is_due_today_until_it_is_out() {
-        let eight = TimeOfDay::new(8, 0);
-        let yesterday = NaiveDate::from_ymd_opt(2026, 10, 21);
-        let today = NaiveDate::from_ymd_opt(2026, 10, 22);
-        assert_eq!(
-            next_daily(at("2026-10-22", "07:00"), eight, yesterday),
-            at("2026-10-22", "08:00")
-        );
-        // Past its time and not out yet: still today's (late).
-        assert_eq!(
-            next_daily(at("2026-10-22", "09:00"), eight, yesterday),
-            at("2026-10-22", "08:00")
-        );
-        assert_eq!(
-            next_daily(at("2026-10-22", "09:00"), eight, today),
-            at("2026-10-23", "08:00")
-        );
-    }
-
     #[test]
     fn rounds_are_reported_for_the_status_file() {
         use mxbot_common::supervise::{report, snapshot};
@@ -542,31 +558,5 @@ mod tests {
             task.last_err_reason.as_deref(),
             Some("Prometheus alerts not read; daily report not sent")
         );
-    }
-
-    #[test]
-    fn weekly_summary_is_due_on_its_day_once_a_week() {
-        // 2026-10-19 is a Monday (ISO week 43)
-        assert!(weekly_due(
-            at("2026-10-19", "00:00"),
-            Weekday::Mon,
-            Some(42)
-        ));
-        assert!(weekly_due(at("2026-10-19", "00:03"), Weekday::Mon, None));
-        assert!(!weekly_due(
-            at("2026-10-19", "00:03"),
-            Weekday::Mon,
-            Some(43)
-        ));
-        assert!(!weekly_due(
-            at("2026-10-20", "00:00"),
-            Weekday::Mon,
-            Some(42)
-        ));
-        assert!(weekly_due(
-            at("2026-10-25", "09:00"),
-            Weekday::Sun,
-            Some(42)
-        ));
     }
 }

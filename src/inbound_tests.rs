@@ -58,6 +58,7 @@ async fn health_bot() -> Health {
         config: Arc::new(config),
         state: Arc::new(Mutex::new(State::default())),
         state_path: store.join("state.json"),
+        zone: mxbot_common::clock::Zone::DEFAULT,
         room_id: room(HOUSE).to_owned(),
         alert_room_id: room(HOUSE).to_owned(),
         client: bot.client.clone(),
