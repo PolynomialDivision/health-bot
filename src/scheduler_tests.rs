@@ -295,3 +295,67 @@ async fn without_a_snapshot_the_daily_report_stays_due_until_one_comes() {
     assert_eq!(dailies(bench.sent().await), 1);
     assert_eq!(bench.next_due(), at("2026-12-02T07:00:00Z"));
 }
+
+/// The state file as the image before this one leaves it (its `State::save`), every field set:
+/// an alert in its cooldown and gone since 08:55, a parity check running, the reports of
+/// Monday 30 November done, Prometheus failed twice, a backup seen.
+const EVERY_FIELD: &str = r#"{
+  "last_alert_sent": {
+    "disk_temp_warn:sda": "2026-11-30T08:00:00Z"
+  },
+  "resolved_since": {
+    "disk_temp_warn:sda": "2026-11-30T08:55:00Z"
+  },
+  "parity_action": "Parity check",
+  "last_daily_report": "2026-11-30",
+  "last_weekly_report": 49,
+  "prometheus_failures": 2,
+  "parity_syncing": true,
+  "backups_ok": [
+    "appdata"
+  ],
+  "backups_initialized": true
+}"#;
+
+#[tokio::test]
+async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
+    let state = State {
+        last_alert_sent: [("disk_temp_warn:sda".to_owned(), utc("2026-11-30T08:00:00Z"))].into(),
+        resolved_since: [("disk_temp_warn:sda".to_owned(), utc("2026-11-30T08:55:00Z"))].into(),
+        parity_action: Some("Parity check".to_owned()),
+        last_daily_report: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()),
+        last_weekly_report: Some(49),
+        prometheus_failures: 2,
+        parity_syncing: true,
+        backups_ok: ["appdata".to_owned()].into(),
+        backups_initialized: true,
+    };
+    assert_eq!(serde_json::to_string_pretty(&state).unwrap(), EVERY_FIELD);
+
+    // Monday 30 November, 10:00 in Berlin: both reports were made, the check has ended
+    let bench = Bench::new(EVERY_FIELD).await;
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-30T09:00:00Z").await;
+    assert_eq!(bench.sent().await, ["✅ **NAS**: Parity check completed"]);
+    let saved = bench.saved();
+    assert_eq!(saved["parity_syncing"], false);
+    assert_eq!(saved["parity_action"], serde_json::Value::Null);
+    assert_eq!(saved["last_daily_report"], "2026-11-30");
+    assert_eq!(saved["last_weekly_report"], 49);
+    assert_eq!(saved["prometheus_failures"], 2);
+    assert_eq!(
+        saved["backups_ok"],
+        serde_json::json!([]),
+        "the backup is gone, not news"
+    );
+    assert_eq!(saved["backups_initialized"], true);
+    // gone since 08:55 (the alerts clear by the clock, not the poll's time): past its grace
+    // now, so forgotten; without the file's time it would only start its grace now
+    assert_eq!(saved["last_alert_sent"], serde_json::json!({}));
+    assert_eq!(saved["resolved_since"], serde_json::json!({}));
+
+    // a restart: nothing again
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-30T09:05:00Z").await;
+    assert_eq!(bench.sent().await, ["✅ **NAS**: Parity check completed"]);
+}
