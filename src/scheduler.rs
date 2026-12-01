@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Datelike, Utc};
 use mxbot_common::{
     clock::Tz,
+    persist::NotSaved,
     schedule::{Delivery, Job, Ledger, Outcome, Rule, Runner, Slot},
     supervise::Alive,
 };
@@ -145,24 +146,30 @@ impl<'a> Reports<'a> {
 
 impl Ledger for Reports<'_> {
     async fn is_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<bool> {
-        let state = self.ctx.state.lock().await;
         let date = slot.local.date();
-        Ok(if entry == DAILY {
-            state.last_daily_report == Some(date)
-        } else {
-            state.last_weekly_report == Some(date.iso_week().week())
-        })
+        Ok(self.ctx.state.read(|state| {
+            if entry == DAILY {
+                state.last_daily_report == Some(date)
+            } else {
+                state.last_weekly_report == Some(date.iso_week().week())
+            }
+        }))
     }
 
     async fn mark_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<()> {
-        let mut state = self.ctx.state.lock().await;
         let date = slot.local.date();
-        if entry == DAILY {
-            state.last_daily_report = Some(date);
-        } else {
-            state.last_weekly_report = Some(date.iso_week().week());
-        }
-        let saved = state.save(&self.ctx.state_path).await;
+        let saved = self
+            .ctx
+            .state
+            .change(|state| {
+                if entry == DAILY {
+                    state.last_daily_report = Some(date);
+                } else {
+                    state.last_weekly_report = Some(date.iso_week().week());
+                }
+            })
+            .await
+            .map_err(NotSaved::into_error);
         if let Err(error) = &saved {
             *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{error:#}"));
         }
@@ -179,16 +186,22 @@ async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, bool) {
     };
     match prometheus::firing(&prom.url, std::time::Duration::from_secs(prom.timeout_secs)).await {
         Ok(firing) => {
-            ctx.state.lock().await.prometheus_failures = 0;
+            ctx.state
+                .change(|state| state.prometheus_failures = 0)
+                .await
+                .ok();
             (firing, true)
         }
         Err(e) => {
             warn!("Prometheus alerts not read: {e:#}");
-            let failures = {
-                let mut state = ctx.state.lock().await;
-                state.prometheus_failures += 1;
-                state.prometheus_failures
-            };
+            let failures = ctx
+                .state
+                .change(|state| {
+                    state.prometheus_failures += 1;
+                    state.prometheus_failures
+                })
+                .await
+                .unwrap_or_else(|not_saved| not_saved.value);
             let issues = if failures >= 3 {
                 vec![prometheus::unreachable(&e)]
             } else {
@@ -415,10 +428,9 @@ async fn notify_parity_events(
         .array
         .sync_progress
         .map(|_| unraid.array.sync_action.as_deref().unwrap_or("Parity sync"));
-    let (was_syncing, started_as) = {
-        let state = ctx.state.lock().await;
-        (state.parity_syncing, state.parity_action.clone())
-    };
+    let (was_syncing, started_as) = ctx
+        .state
+        .read(|state| (state.parity_syncing, state.parity_action.clone()));
 
     if let Some(msg) = parity_event(
         &unraid.server_name,
@@ -433,13 +445,15 @@ async fn notify_parity_events(
         }
     }
 
-    let mut state = ctx.state.lock().await;
+    // written only when it changed
     let action = now_action.map(str::to_owned);
-    if state.parity_syncing != now_action.is_some() || state.parity_action != action {
-        state.parity_syncing = now_action.is_some();
-        state.parity_action = action;
-        state.save(&ctx.state_path).await.ok();
-    }
+    ctx.state
+        .change(|state| {
+            state.parity_syncing = now_action.is_some();
+            state.parity_action = action;
+        })
+        .await
+        .ok();
 }
 
 async fn notify_backup_events(
@@ -450,8 +464,7 @@ async fn notify_backup_events(
 
     let mut msgs: Vec<(String, String)> = Vec::new();
 
-    {
-        let state = ctx.state.lock().await;
+    ctx.state.read(|state| {
         if state.backups_initialized {
             for b in &unraid.backups {
                 let was_ok = state.backups_ok.contains(&b.name);
@@ -467,7 +480,7 @@ async fn notify_backup_events(
                 }
             }
         }
-    }
+    });
 
     let mut now_ok: std::collections::HashSet<String> = unraid
         .backups
@@ -484,12 +497,14 @@ async fn notify_backup_events(
         }
     }
 
-    let mut state = ctx.state.lock().await;
-    if state.backups_ok != now_ok || !state.backups_initialized {
-        state.backups_ok = now_ok;
-        state.backups_initialized = true;
-        state.save(&ctx.state_path).await.ok();
-    }
+    // written only when it changed
+    ctx.state
+        .change(|state| {
+            state.backups_ok = now_ok;
+            state.backups_initialized = true;
+        })
+        .await
+        .ok();
 }
 
 #[cfg(test)]

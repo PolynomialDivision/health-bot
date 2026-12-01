@@ -1,9 +1,5 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -53,26 +49,6 @@ pub struct State {
 }
 
 impl State {
-    pub async fn load(path: &Path) -> Result<Self> {
-        if tokio::fs::metadata(path).await.is_ok() {
-            let s = tokio::fs::read_to_string(path).await?;
-            // A damaged file must not keep the bot from starting; its cooldowns start over.
-            Ok(serde_json::from_str(&s).unwrap_or_else(|e| {
-                tracing::warn!(
-                    "State file {} unreadable, starting fresh: {e}",
-                    path.display()
-                );
-                Self::default()
-            }))
-        } else {
-            Ok(Self::default())
-        }
-    }
-
-    pub async fn save(&self, path: &Path) -> Result<()> {
-        mxbot_common::persist::save_json_atomic(path, self).await
-    }
-
     /// Returns true if the cooldown window has elapsed for this alert code.
     pub fn should_send_alert(&self, code: &str, cooldown_secs: u64) -> bool {
         match self.last_alert_sent.get(code) {
@@ -207,21 +183,17 @@ mod tests {
 
     #[tokio::test]
     async fn corrupt_state_file_loads_as_default() {
+        use mxbot_common::persist::{IfDamaged, JsonFile};
         let dir = std::env::temp_dir().join(format!("health-bot-state-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         std::fs::write(&path, "{not json").unwrap();
-        let state = State::load(&path).await.unwrap();
-        assert!(state.last_alert_sent.is_empty());
+        let state: JsonFile<State> = JsonFile::open(&path, IfDamaged::Quarantine).await.unwrap();
+        assert!(state.read(|s| s.last_alert_sent.is_empty()));
 
-        let mut saved = State::default();
-        saved.record_alert("x");
-        saved.save(&path).await.unwrap();
-        assert!(State::load(&path)
-            .await
-            .unwrap()
-            .last_alert_sent
-            .contains_key("x"));
+        state.change(|s| s.record_alert("x")).await.unwrap();
+        let reopened: JsonFile<State> = JsonFile::open(&path, IfDamaged::Quarantine).await.unwrap();
+        assert!(reopened.read(|s| s.last_alert_sent.contains_key("x")));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

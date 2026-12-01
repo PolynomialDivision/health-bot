@@ -7,6 +7,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
+    persist::{IfDamaged, JsonFile},
     testing::{deliver, events, security, Homeserver},
 };
 
@@ -56,8 +57,9 @@ async fn health_bot() -> Health {
     let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
     let ctx = BotContext {
         config: Arc::new(config),
-        state: Arc::new(Mutex::new(State::default())),
-        state_path: store.join("state.json"),
+        state: JsonFile::open(store.join("state.json"), IfDamaged::Quarantine)
+            .await
+            .unwrap(),
         zone: mxbot_common::clock::Zone::DEFAULT,
         room_id: room(HOUSE).to_owned(),
         alert_room_id: room(HOUSE).to_owned(),

@@ -3,10 +3,10 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use mxbot_common::{
     dispatch::{Command, Event, InboundBuilder},
+    persist::{IfDamaged, JsonFile},
     supervise::supervise_ticking,
     Bot,
 };
-use tokio::sync::Mutex;
 use tracing::{error, info};
 
 mod alerts;
@@ -41,8 +41,9 @@ async fn main() -> Result<()> {
     tokio::fs::create_dir_all(&store_path).await?;
 
     // ── State ─────────────────────────────────────────────────────────────────
-    let state_path = store_path.join("state.json");
-    let state = Arc::new(Mutex::new(State::load(&state_path).await?));
+    // A damaged file is moved aside: the cooldowns start over.
+    let state: JsonFile<State> =
+        JsonFile::open(store_path.join("state.json"), IfDamaged::Quarantine).await?;
 
     // ── Monitoring providers ──────────────────────────────────────────────────
     let unraid_provider = UnraidProvider::new(
@@ -73,7 +74,6 @@ async fn main() -> Result<()> {
     let ctx = BotContext {
         config: Arc::clone(&config),
         state,
-        state_path,
         zone,
         room_id: room_id.clone(),
         alert_room_id,

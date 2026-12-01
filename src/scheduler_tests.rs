@@ -8,11 +8,11 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use chrono::{DateTime, Utc};
 use mxbot_common::{
     matrix_sdk::ruma::{RoomId, TransactionId},
+    persist::{IfDamaged, JsonFile},
     supervise::{self, Alive},
     testing::{security, Homeserver},
     Bot,
 };
-use tokio::sync::Mutex;
 
 use crate::{
     config::Config,
@@ -119,11 +119,11 @@ impl Bench {
         let config = include_str!("../config.example.toml")
             .replace("weekly_summary_day = 0", "weekly_summary_day = 1");
         let config: Config = toml::from_str(&config).unwrap();
-        let state_path = self.store.join("state.json");
         let ctx = BotContext {
             config: Arc::new(config),
-            state: Arc::new(Mutex::new(State::load(&state_path).await.unwrap())),
-            state_path,
+            state: JsonFile::open(self.store.join("state.json"), IfDamaged::Quarantine)
+                .await
+                .unwrap(),
             zone: mxbot_common::clock::Zone::DEFAULT,
             room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             alert_room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),

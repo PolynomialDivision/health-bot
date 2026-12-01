@@ -20,13 +20,14 @@ pub async fn process_alerts(
     let active_codes: Vec<String> = issues.iter().map(|i| i.code.clone()).collect();
 
     // Clear state entries for issues that have resolved
+    // Also when nothing is sent: what is gone since when survives a restart.
+    let now = chrono::Utc::now();
+    if let Err(e) = ctx
+        .state
+        .change(|state| state.clear_resolved_alerts(&active_codes, unknown, now))
+        .await
     {
-        let mut state = ctx.state.lock().await;
-        state.clear_resolved_alerts(&active_codes, unknown, chrono::Utc::now());
-        // Also when nothing is sent: what is gone since when survives a restart.
-        if let Err(e) = state.save(&ctx.state_path).await {
-            warn!("Failed to save the alert state: {e}");
-        }
+        warn!("Failed to save the alert state: {e}");
     }
 
     // Group by level for batching
@@ -42,9 +43,7 @@ pub async fn process_alerts(
     for issue in criticals.iter().chain(warnings.iter()) {
         let should_send = ctx
             .state
-            .lock()
-            .await
-            .should_send_alert(&issue.code, cooldown);
+            .read(|state| state.should_send_alert(&issue.code, cooldown));
         if !should_send {
             continue;
         }
@@ -61,9 +60,10 @@ pub async fn process_alerts(
         if let Err(e) = send_to_room(ctx, &ctx.alert_room_id, &msg).await {
             warn!(code = %issue.code, "Failed to send alert: {e}");
         } else {
-            let mut state = ctx.state.lock().await;
-            state.record_alert(&issue.code);
-            state.save(&ctx.state_path).await.ok();
+            ctx.state
+                .change(|state| state.record_alert(&issue.code))
+                .await
+                .ok();
         }
     }
 }

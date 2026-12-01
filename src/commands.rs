@@ -147,13 +147,13 @@ where
 }
 
 async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
-    let state = ctx.state.lock().await;
-    if state.last_alert_sent.is_empty() {
+    let last_alert_sent = ctx.state.read(|state| state.last_alert_sent.clone());
+    if last_alert_sent.is_empty() {
         return Ok(Some("✅ No active alerts.".to_owned()));
     }
     let now = chrono::Utc::now();
     let mut lines = vec!["🔕 **Muted alerts**".to_owned()];
-    for (code, last_sent) in &state.last_alert_sent {
+    for (code, last_sent) in &last_alert_sent {
         let age_secs = now.signed_duration_since(*last_sent).num_seconds().max(0) as u64;
         let cooldown = ctx.config.alerts.cooldown_secs;
         let remaining = cooldown.saturating_sub(age_secs);
