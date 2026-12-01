@@ -5,6 +5,7 @@ use mxbot_common::{
     clock::Tz,
     persist::NotSaved,
     schedule::{Delivery, Job, Ledger, Outcome, Rule, Runner, Slot},
+    send::{Occurrence, SendKey},
     supervise::Alive,
 };
 use tracing::{error, info, warn};
@@ -101,14 +102,14 @@ impl Polls {
         let unraid = snapshot.as_ref().and_then(|s| s.data.as_unraid());
         let ledger = Reports::new(ctx);
         let local = now.with_timezone(&ctx.zone.tz());
-        let mut daily = |_: Slot| send_daily(ctx, unraid, local);
+        let mut daily = |slot: Slot| send_daily(ctx, unraid, local, slot);
         let polled = self.daily.poll(&ledger, now, &mut daily).await;
         // without a snapshot the round already says why
         if let (Some(_), Some((_, Outcome::RetryIn(_)))) = (unraid, &polled.ran) {
             round.problem("daily report not sent");
         }
         alive.next_due(polled.due.map(SystemTime::from));
-        let mut weekly = |_: Slot| send_weekly(ctx, unraid);
+        let mut weekly = |slot: Slot| send_weekly(ctx, unraid, slot);
         let polled = self.weekly.poll(&ledger, now, &mut weekly).await;
         if let (Some(_), Some((_, Outcome::RetryIn(_)))) = (unraid, &polled.ran) {
             round.problem("weekly summary not sent");
@@ -339,14 +340,17 @@ async fn send_daily(
     ctx: &BotContext,
     unraid: Option<&UnraidSnapshot>,
     local: DateTime<Tz>,
+    slot: Slot,
 ) -> Outcome {
     let Some(unraid) = unraid else {
         return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing daily health report");
     let report = reports::daily_report(unraid, &local);
-    // Recorded only once it is out: a failed send is tried again at the next poll.
-    match alerts::send_to_room(ctx, &ctx.room_id, &report).await {
+    // Recorded only once it is out: a failed send is tried again at the next poll, under the
+    // slot's key (a stop before it was recorded sends no second report either).
+    let key = SendKey::new("health:daily", Occurrence::id(slot.key()));
+    match alerts::send_to_room(ctx, &ctx.room_id, &report, &key).await {
         Ok(()) => Outcome::Done,
         Err(e) => {
             error!("Failed to send the daily report: {e}");
@@ -357,13 +361,14 @@ async fn send_daily(
 
 /// Send the weekly summary from the poll's snapshot; without one, it is tried again at the
 /// next poll ([`send_daily`]).
-async fn send_weekly(ctx: &BotContext, unraid: Option<&UnraidSnapshot>) -> Outcome {
+async fn send_weekly(ctx: &BotContext, unraid: Option<&UnraidSnapshot>, slot: Slot) -> Outcome {
     let Some(unraid) = unraid else {
         return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing weekly health summary");
     let report = format_weekly(unraid);
-    match alerts::send_to_room(ctx, &ctx.room_id, &report).await {
+    let key = SendKey::new("health:weekly", Occurrence::id(slot.key()));
+    match alerts::send_to_room(ctx, &ctx.room_id, &report, &key).await {
         Ok(()) => Outcome::Done,
         Err(e) => {
             error!("Failed to send the weekly summary: {e}");
@@ -439,7 +444,7 @@ async fn notify_parity_events(
         started_as.as_deref(),
     ) {
         // Not sent: the change stays unrecorded, and is tried again on the next tick.
-        if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, &msg).await {
+        if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, &msg, &SendKey::fresh()).await {
             error!("Failed to send parity event notification: {e}");
             return;
         }
@@ -491,7 +496,7 @@ async fn notify_backup_events(
 
     for (name, msg) in &msgs {
         // Not sent: it does not count as seen, and is tried again on the next tick.
-        if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, msg).await {
+        if let Err(e) = alerts::send_to_room(ctx, &ctx.room_id, msg, &SendKey::fresh()).await {
             error!("Failed to send backup event notification: {e}");
             now_ok.remove(name);
         }

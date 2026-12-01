@@ -1,5 +1,5 @@
 use matrix_sdk::ruma::OwnedRoomId;
-use mxbot_common::matrix_sdk;
+use mxbot_common::{matrix_sdk, send::SendKey};
 use tracing::{info, warn};
 
 use crate::{
@@ -57,7 +57,8 @@ pub async fn process_alerts(
             issue.message,
         );
 
-        if let Err(e) = send_to_room(ctx, &ctx.alert_room_id, &msg).await {
+        let key = SendKey::fresh();
+        if let Err(e) = send_to_room(ctx, &ctx.alert_room_id, &msg, &key).await {
             warn!(code = %issue.code, "Failed to send alert: {e}");
         } else {
             ctx.state
@@ -68,16 +69,18 @@ pub async fn process_alerts(
     }
 }
 
+/// Post `text` into `room_id` under `key` (a send repeated under the same key is the same
+/// message to the homeserver).
 pub async fn send_to_room(
     ctx: &BotContext,
     room_id: &OwnedRoomId,
     text: &str,
+    key: &SendKey,
 ) -> anyhow::Result<()> {
     let room = ctx
         .client
         .get_room(room_id)
         .ok_or_else(|| anyhow::anyhow!("Room {room_id} not joined"))?;
-    let key = mxbot_common::send::SendKey::fresh();
-    mxbot_common::send::post(&room, &format::markdown(text), &key).await?;
+    mxbot_common::send::post(&room, &format::markdown(text), key).await?;
     Ok(())
 }

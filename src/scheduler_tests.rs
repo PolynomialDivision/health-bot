@@ -359,3 +359,31 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
     bench.poll(&mut polls, "2026-11-30T09:05:00Z").await;
     assert_eq!(bench.sent().await, ["✅ **NAS**: Parity check completed"]);
 }
+
+/// A stop between sending the reports and keeping that they went out: after the restart they
+/// go again, each under the transaction of its slot, so the server makes no second message.
+#[tokio::test]
+async fn a_report_sent_again_after_a_stop_before_it_was_kept_is_one_message() {
+    // Monday 30 November 2026 (ISO week 49): the daily report at 08:00, the weekly summary
+    let before = state_file("2026-11-29", 48);
+    let bench = Bench::new(&before).await;
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-30T07:00:00Z").await;
+    assert_eq!(bench.sent().await.len(), 2);
+    // as if the bot stopped before it kept them
+    std::fs::write(bench.store.join("state.json"), &before).unwrap();
+    let mut polls = bench.start().await;
+    bench.poll(&mut polls, "2026-11-30T07:05:00Z").await;
+    let sent = bench.sent().await;
+    assert_eq!(sent.len(), 4, "sent again: {sent:?}");
+    let mut made: Vec<String> = bench
+        .server
+        .requests_to("/send/m.room.message/")
+        .await
+        .into_iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    made.sort();
+    made.dedup();
+    assert_eq!(made.len(), 2, "{made:?}");
+}
