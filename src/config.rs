@@ -241,14 +241,36 @@ pub struct AlertsConfig {
     /// Minimum seconds between identical alerts (deduplication window).
     #[serde(default = "default_cooldown")]
     pub cooldown_secs: u64,
+    /// An alert lives on one message: the alerts a round raises are one message, edited to
+    /// "resolved after …" line by line, repeated in its thread. Off: each alert a message of
+    /// its own, repeated as a new one, nothing when it is resolved (as before 2026-12).
+    #[serde(default = "yes")]
+    pub one_message: bool,
+    /// 🔕 from an admin on an alert message mutes its repeats for 24 hours; the bot offers it
+    /// as a button. Only with `one_message`.
+    #[serde(default = "yes")]
+    pub mute_reaction: bool,
+}
+
+impl AlertsConfig {
+    /// Whether 🔕 mutes (it needs the alert message).
+    pub fn mutes(&self) -> bool {
+        self.one_message && self.mute_reaction
+    }
 }
 
 impl Default for AlertsConfig {
     fn default() -> Self {
         Self {
             cooldown_secs: default_cooldown(),
+            one_message: yes(),
+            mute_reaction: yes(),
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_cooldown() -> u64 {
@@ -336,6 +358,27 @@ mod tests {
         );
         let zero = with_schedule("daily_report_time = \"08:00\"\npoll_interval_secs = 0").unwrap();
         assert!(zero.validate().is_err());
+    }
+
+    #[test]
+    fn an_alert_lives_on_one_message_and_mutes_unless_switched_off() {
+        let config: Config = toml::from_str(HOUSE_INFRA).unwrap();
+        assert!(config.alerts.one_message);
+        assert!(config.alerts.mutes());
+        let example: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(example.alerts.one_message && example.alerts.mutes());
+        let with = |alerts: &str| -> AlertsConfig {
+            let config: Config = toml::from_str(
+                &HOUSE_INFRA.replace("[alerts]\n", &format!("[alerts]\n{alerts}\n")),
+            )
+            .unwrap();
+            config.alerts
+        };
+        let off = with("one_message = false");
+        assert!(!off.one_message && !off.mutes());
+        let no_mute = with("mute_reaction = false");
+        assert!(no_mute.one_message && !no_mute.mutes());
+        assert_eq!(with("").cooldown_secs, 86400);
     }
 
     // These values end up in a remote shell command, so the allow-lists

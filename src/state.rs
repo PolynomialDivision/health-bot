@@ -1,7 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use mxbot_common::{
+    matrix_sdk::ruma::{OwnedEventId, OwnedRoomId},
+    reaction::Buttons,
+};
 use serde::{Deserialize, Serialize};
+
+use crate::providers::unraid::types::IssueLevel;
 
 /// How long an alerted issue must be gone before its cooldown is forgotten.
 pub const RESOLVE_GRACE_MINUTES: i64 = 30;
@@ -46,6 +52,59 @@ pub struct State {
     /// Prevents false "backup completed" on first startup.
     #[serde(default)]
     pub backups_initialized: bool,
+
+    /// The alert messages (`[alerts] one_message`): the alerts of one round on one message,
+    /// edited as they are resolved, repeated in its thread. Not written while there is none.
+    /// An image before this one reads the file and leaves the field out when it writes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alert_messages: Vec<AlertMessage>,
+}
+
+/// One message in the alert room with the alerts one round raised.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AlertMessage {
+    /// Its name as a live message (`alert:<when it was raised>`).
+    pub id: String,
+    pub room: OwnedRoomId,
+    /// Its event, once it is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<OwnedEventId>,
+    pub raised: DateTime<Utc>,
+    /// Its alerts, the critical ones first.
+    pub lines: Vec<AlertLine>,
+    /// The bot's reactions under it (the 🔕 button), as placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<Buttons>,
+    /// Its newest repeat in its thread: each alert's code and what it said then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeated: Vec<(String, String)>,
+}
+
+/// One alert on an [`AlertMessage`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AlertLine {
+    pub code: String,
+    pub level: IssueLevel,
+    /// The server it is about, and what it said when it was raised.
+    pub server: String,
+    pub message: String,
+    /// Since when it is gone, once it is resolved (gone for the grace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<DateTime<Utc>>,
+}
+
+impl AlertMessage {
+    /// Whether every alert on it is resolved.
+    pub fn is_resolved(&self) -> bool {
+        self.lines.iter().all(|line| line.resolved.is_some())
+    }
+
+    /// The alert of `code` on it that is not resolved yet.
+    pub fn active(&self, code: &str) -> Option<&AlertLine> {
+        self.lines
+            .iter()
+            .find(|line| line.code == code && line.resolved.is_none())
+    }
 }
 
 impl State {
@@ -70,14 +129,17 @@ impl State {
     /// a flapping Prometheus alert, a shaky SSH connection) is reported once per cooldown, not
     /// on every return. `unknown`: codes this round could not see (a source that failed to
     /// answer); they are kept as they are.
+    ///
+    /// The codes forgotten now, each with since when it was gone.
     pub fn clear_resolved_alerts(
         &mut self,
         active_codes: &[String],
         unknown: &dyn Fn(&str) -> bool,
         now: DateTime<Utc>,
-    ) {
+    ) -> HashMap<String, DateTime<Utc>> {
         let grace = chrono::Duration::minutes(RESOLVE_GRACE_MINUTES);
         let resolved_since = &mut self.resolved_since;
+        let mut forgotten = HashMap::new();
         self.last_alert_sent.retain(|code, _| {
             if active_codes.contains(code) {
                 resolved_since.remove(code);
@@ -89,6 +151,7 @@ impl State {
             let since = *resolved_since.entry(code.clone()).or_insert(now);
             if now.signed_duration_since(since) >= grace {
                 resolved_since.remove(code);
+                forgotten.insert(code.clone(), since);
                 return false;
             }
             true
@@ -96,6 +159,7 @@ impl State {
         let alerted = &self.last_alert_sent;
         self.resolved_since
             .retain(|code, _| alerted.contains_key(code));
+        forgotten
     }
 }
 

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use mxbot_common::{
     dispatch::{Command, Event, InboundBuilder},
     persist::{IfDamaged, JsonFile},
-    supervise::supervise_ticking,
+    supervise::{supervise, supervise_ticking},
     Bot,
 };
 use tracing::{error, info};
@@ -71,6 +71,20 @@ async fn main() -> Result<()> {
         .await?;
     let client = bot.client.clone();
 
+    // ── Alert messages (posted, edited, repeated through their own outbox) ───
+    let alert_messages = match config.alerts.one_message {
+        true => Some(
+            alerts::open(
+                client.clone(),
+                state.clone(),
+                config.alerts.mutes(),
+                &store_path.join(alerts::OUTBOX_FILE),
+            )
+            .await?,
+        ),
+        false => None,
+    };
+
     let ctx = BotContext {
         config: Arc::clone(&config),
         state,
@@ -78,8 +92,14 @@ async fn main() -> Result<()> {
         room_id: room_id.clone(),
         alert_room_id,
         client: client.clone(),
+        bot: bot.clone(),
+        alerts: alert_messages.clone(),
         providers,
     };
+    // what had to wait for the homeserver (also from before a restart): when it is back
+    if let Some(live) = alert_messages {
+        supervise("alert messages", live.run());
+    }
 
     // ── Command handler ───────────────────────────────────────────────────────
     inbound(&bot, &ctx).start().await?;

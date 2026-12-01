@@ -133,15 +133,36 @@ impl Bench {
                 .replace("weekly_summary_day = 0", "weekly_summary_day = 1"),
         );
         let config: Config = toml::from_str(&config).unwrap();
-        let ctx = BotContext {
-            config: Arc::new(config),
-            state: JsonFile::open(self.store.join("state.json"), IfDamaged::Quarantine)
+        let state = JsonFile::open(self.store.join("state.json"), IfDamaged::Quarantine)
+            .await
+            .unwrap();
+        let alerts = match config.alerts.one_message {
+            true => Some(
+                crate::alerts::open_with(
+                    self.bot.client.clone(),
+                    state.clone(),
+                    config.alerts.mutes(),
+                    &self.store.join(crate::alerts::OUTBOX_FILE),
+                    // what waits for the homeserver goes at the next round
+                    mxbot_common::outbox::Policy {
+                        backoff: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                )
                 .await
                 .unwrap(),
+            ),
+            false => None,
+        };
+        let ctx = BotContext {
+            config: Arc::new(config),
+            state,
             zone: mxbot_common::clock::Zone::DEFAULT,
             room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             alert_room_id: <&RoomId>::try_from(HOUSE).unwrap().to_owned(),
             client: self.bot.client.clone(),
+            bot: self.bot.clone(),
+            alerts,
             providers: Arc::new(vec![Box::new(provider) as Box<dyn Provider>]),
         };
         Polls::new(ctx)
@@ -343,6 +364,8 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         parity_syncing: true,
         backups_ok: ["appdata".to_owned()].into(),
         backups_initialized: true,
+        // not written while empty: the file reads as before
+        alert_messages: Vec::new(),
     };
     assert_eq!(serde_json::to_string_pretty(&state).unwrap(), EVERY_FIELD);
 

@@ -5,7 +5,11 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
-use mxbot_common::testing::Sent;
+use mxbot_common::testing::{
+    wiremock::{self, matchers::path_regex, Mock, ResponseTemplate},
+    Sent, BOT_USER,
+};
+use serde_json::{json, Value};
 
 use crate::{
     providers::{
@@ -114,6 +118,13 @@ async fn gone_past_grace(polls: &Polls) {
         .unwrap();
 }
 
+/// The example config with the alert message switched off.
+fn switched_off(config: String) -> String {
+    let off = config.replace("one_message = true", "one_message = false");
+    assert_ne!(off, config);
+    off
+}
+
 fn message(body: &str) -> (String, String, Option<String>, Option<String>) {
     ("m.room.message".to_owned(), body.to_owned(), None, None)
 }
@@ -122,10 +133,10 @@ fn message(body: &str) -> (String, String, Option<String>, Option<String>) {
 /// critical ones first, `m.text` that names nobody; after the cooldown the same message again;
 /// nothing when it is resolved.
 #[tokio::test]
-async fn today_each_alert_is_a_message_of_its_own_repeated_anew_and_resolved_in_silence() {
+async fn switched_off_each_alert_is_a_message_of_its_own_repeated_anew_and_resolved_in_silence() {
     let bench = Bench::new(&state_file("2026-12-01", 49)).await;
     let issues = Issues::default();
-    let mut polls = bench.start_with(issues.clone()).await;
+    let mut polls = bench.start_configured(issues.clone(), switched_off).await;
     issues.set(&[memory(91), degraded()]);
     bench.poll(&mut polls, LATER).await;
     let sent = sent_since(&bench, 0).await;
@@ -158,4 +169,552 @@ async fn today_each_alert_is_a_message_of_its_own_repeated_anew_and_resolved_in_
         .as_object()
         .unwrap()
         .contains_key("array_degraded"));
+}
+
+// ── The alert on one message ────────────────────────────────────────────────
+
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+
+/// Others' reactions on the bot's messages as `/relations` answers them (the newest first):
+/// what the test puts there, as (target, sender, key, given that long ago).
+#[derive(Clone, Default)]
+struct Taps(Arc<Mutex<Vec<Tap>>>);
+
+/// (target, sender, key, given that long ago)
+type Tap = (String, String, String, Duration);
+
+impl Taps {
+    fn give(&self, target: &str, sender: &str, key: &str, ago: Duration) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((target.to_owned(), sender.to_owned(), key.to_owned(), ago));
+    }
+
+    /// Every reaction taken back.
+    fn take_back(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+impl wiremock::Respond for Taps {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let path = request.url.path().replace("%24", "$");
+        let mut chunk: Vec<(i64, Value)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, (target, ..))| path.contains(&format!("/relations/{target}/")))
+            .map(|(n, (target, sender, key, ago))| {
+                let at = (Utc::now() - *ago).timestamp_millis();
+                let event = json!({
+                    "type": "m.reaction", "event_id": format!("$tap-{n}"),
+                    "room_id": crate::scheduler_tests::HOUSE, "sender": sender,
+                    "origin_server_ts": at,
+                    "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+                });
+                (at, event)
+            })
+            .collect();
+        chunk.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"chunk": chunk.into_iter().map(|(_, e)| e).collect::<Vec<_>>()}))
+    }
+}
+
+/// The bot with its alerts on one message (the example config), the issues the test sets and
+/// the reactions others gave.
+async fn alert_bench() -> (Bench, Issues, Taps) {
+    let bench = Bench::new(&state_file("2026-12-01", 49)).await;
+    let taps = Taps::default();
+    Mock::given(path_regex(r"/relations/[^/]+/m\.annotation"))
+        .respond_with(taps.clone())
+        .mount(bench.server.server().server())
+        .await;
+    (bench, Issues::default(), taps)
+}
+
+/// The alert message was raised `raised` ago, and its issues that are gone have been gone
+/// since `gone` ago (past the grace).
+async fn lasted(polls: &Polls, raised: Duration, gone: Duration) {
+    let now = Utc::now();
+    polls
+        .context()
+        .state
+        .change(|state| {
+            for message in &mut state.alert_messages {
+                message.raised = now - raised;
+            }
+            for since in state.resolved_since.values_mut() {
+                *since = now - gone;
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// The issues that are gone have been gone since `after` after the alert message was raised
+/// (past the grace).
+async fn gone(polls: &Polls, after: Duration) {
+    polls
+        .context()
+        .state
+        .change(|state| {
+            let raised = state.alert_messages[0].raised;
+            for since in state.resolved_since.values_mut() {
+                *since = raised + after;
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// (event type, relation, target, body) of a send.
+type What = (String, Option<String>, Option<String>, String);
+
+/// [`What`] of a send; the body of an edit is its new content's.
+fn what(sent: &Sent) -> What {
+    let body = match sent.rel_type() {
+        Some("m.replace") => sent.content["m.new_content"]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        _ => sent.body().to_owned(),
+    };
+    let event_type = sent.event_type.clone();
+    let target = match event_type.as_str() {
+        "m.room.redaction" => sent.redacts().map(str::to_owned),
+        _ => sent.relates_to().map(str::to_owned),
+    };
+    let rel = sent.rel_type().map(str::to_owned);
+    (event_type, rel, target, body)
+}
+
+fn post(body: &str) -> What {
+    ("m.room.message".to_owned(), None, None, body.to_owned())
+}
+
+fn button(on: &str) -> What {
+    (
+        "m.reaction".to_owned(),
+        Some("m.annotation".to_owned()),
+        Some(on.to_owned()),
+        String::new(),
+    )
+}
+
+fn edit(of: &str, body: &str) -> What {
+    (
+        "m.room.message".to_owned(),
+        Some("m.replace".to_owned()),
+        Some(of.to_owned()),
+        body.to_owned(),
+    )
+}
+
+fn in_thread(of: &str, body: &str) -> What {
+    (
+        "m.room.message".to_owned(),
+        Some("m.thread".to_owned()),
+        Some(of.to_owned()),
+        body.to_owned(),
+    )
+}
+
+fn taken_back(event: &str) -> What {
+    (
+        "m.room.redaction".to_owned(),
+        None,
+        Some(event.to_owned()),
+        String::new(),
+    )
+}
+
+async fn sends(bench: &Bench, from: usize) -> Vec<What> {
+    sent_since(bench, from).await.iter().map(what).collect()
+}
+
+const DEGRADED_RESOLVED: &str = "✅ **NAS**: Array degraded (resolved after 1h 29m)";
+
+#[tokio::test]
+async fn an_alert_is_one_message_and_resolved_it_is_edited_quietly() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    // as before, and the 🔕 button under it
+    assert_eq!(sends(&bench, 0).await, [post(DEGRADED), button("$sent-1")]);
+    let sent = sent_since(&bench, 0).await;
+    assert_eq!(sent[0].content["msgtype"], "m.text");
+    assert_eq!(sent[0].content["m.mentions"], json!({}));
+    assert_eq!(sent[1].key(), Some("🔕"));
+    // gone, not yet for the grace: nothing; then the same message edited, quietly, the button
+    // taken back
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit("$sent-1", DEGRADED_RESOLVED), taken_back("$sent-2")]
+    );
+    let edited = &sent_since(&bench, 2).await[0];
+    assert_eq!(edited.content["msgtype"], "m.text");
+    assert_eq!(edited.content["m.mentions"], json!({}));
+    assert_eq!(edited.content["m.new_content"]["m.mentions"], json!({}));
+    // nothing more, and the same issue later is a new alert
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 4).await, []);
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 4).await, [post(DEGRADED), button("$sent-5")]);
+}
+
+#[tokio::test]
+async fn a_repeat_is_in_the_alerts_thread_as_it_reads_now() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[memory(91)]);
+    bench.poll(&mut polls, LATER).await;
+    sent_ago(&polls, 23).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+    sent_ago(&polls, 25).await;
+    issues.set(&[memory(93)]);
+    bench.poll(&mut polls, LATER).await;
+    let repeat = "🔁 **Still active**\n🟡 **NAS**: Memory usage high: 93%";
+    assert_eq!(sends(&bench, 2).await, [in_thread("$sent-1", repeat)]);
+    let sent = &sent_since(&bench, 2).await[0];
+    // as loud as the repeat was before: m.text that names nobody
+    assert_eq!(sent.content["msgtype"], "m.text");
+    assert_eq!(sent.content["m.mentions"], json!({}));
+    assert_eq!(sent.in_reply_to(), Some("$sent-1"));
+    // once per cooldown
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sent_since(&bench, 3).await.len(), 0);
+}
+
+#[tokio::test]
+async fn two_alerts_of_a_round_are_one_message_resolved_line_by_line() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[memory(91), degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 0).await,
+        [post(&format!("{DEGRADED}\n{MEMORY}")), button("$sent-1")]
+    );
+    issues.set(&[memory(91)]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    // one line resolved, the other still active: the button stays
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit("$sent-1", &format!("{DEGRADED_RESOLVED}\n{MEMORY}"))]
+    );
+    // the active one repeats alone, in the thread
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 3).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{MEMORY}")
+        )]
+    );
+    // the second one resolved: the button goes
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    gone(&polls, Duration::minutes(180) - Duration::minutes(60)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 4).await,
+        [
+            edit(
+                "$sent-1",
+                &format!(
+                    "{DEGRADED_RESOLVED}\n✅ **NAS**: Memory usage high: 91% (resolved after 2h 0m)"
+                )
+            ),
+            taken_back("$sent-2")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_mute_from_an_admin_holds_the_repeats_for_a_day_and_no_longer() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕\u{fe0f}", Duration::hours(23));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+    // the day since the 🔕 is over
+    taps.take_back();
+    taps.give(
+        "$sent-1",
+        ADMIN,
+        "🔕",
+        Duration::hours(24) + Duration::minutes(1),
+    );
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+    // muted again: resolved is still shown
+    taps.give("$sent-1", ADMIN, "🔕", Duration::minutes(5));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sent_since(&bench, 3).await.len(), 0);
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 3).await,
+        [edit("$sent-1", DEGRADED_RESOLVED), taken_back("$sent-2")]
+    );
+    // the same alert anew: a new message, not muted
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 5).await, [post(DEGRADED), button("$sent-6")]);
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 7).await,
+        [in_thread(
+            "$sent-6",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_mute_taken_back_holds_nothing() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+    taps.take_back();
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_mute_from_someone_who_is_no_admin_or_the_bots_own_button_holds_nothing() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ALICE, "🔕", Duration::hours(1));
+    taps.give("$sent-1", BOT_USER, "🔕", Duration::hours(1));
+    taps.give("$sent-1", ADMIN, "👍", Duration::hours(1));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+}
+
+/// A 🔕 given while the bot was away (stopped, or its sync behind): read from the server when
+/// the repeat is due, so it counts.
+#[tokio::test]
+async fn a_mute_given_while_the_bot_was_away_counts() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    drop(polls);
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(2));
+    sent_ago_in_file(&bench, 25);
+    let mut polls = bench.start_with(issues.clone()).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 0).await, [post(DEGRADED), button("$sent-1")]);
+    // and without it the repeat would have come
+    taps.take_back();
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+}
+
+/// [`sent_ago`] in the state file of a bot that is not running.
+fn sent_ago_in_file(bench: &Bench, hours: i64) {
+    let path = bench.store.join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let at = (Utc::now() - Duration::hours(hours)).to_rfc3339();
+    for sent in state["last_alert_sent"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        *sent = Value::from(at.clone());
+    }
+    std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_between_the_alert_and_resolved_edits_the_same_message() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    drop(polls);
+    let mut polls = bench.start_with(issues.clone()).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit("$sent-1", DEGRADED_RESOLVED), taken_back("$sent-2")]
+    );
+}
+
+#[tokio::test]
+async fn resolved_while_the_homeserver_is_away_the_edit_comes_once_it_is_back_also_after_a_restart()
+{
+    mxbot_common::testing::quick_retries();
+    let (bench, issues, _) = alert_bench().await;
+    let away = bench.server.away().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    away.set(true);
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    let tried = sent_since(&bench, 2).await.len();
+    assert!(tried > 0, "the edit was tried");
+    // stopped while it waits, started again: still waiting
+    drop(polls);
+    let polls = bench.start_with(issues.clone()).await;
+    let live = polls.context().alerts.clone().unwrap();
+    live.deliver().await.unwrap();
+    // back: the edit goes, once, under one transaction
+    away.set(false);
+    live.deliver().await.unwrap();
+    let sent = sent_since(&bench, 2).await;
+    let edits: Vec<_> = sent
+        .iter()
+        .filter(|s| s.rel_type() == Some("m.replace"))
+        .collect();
+    assert!(edits
+        .iter()
+        .all(|s| what(s) == edit("$sent-1", DEGRADED_RESOLVED)));
+    let mut paths: Vec<String> = bench
+        .server
+        .requests_to("/send/m.room.message/")
+        .await
+        .into_iter()
+        .skip(1)
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    paths.dedup();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let last = sent.last().unwrap();
+    assert_eq!(what(last), taken_back("$sent-2"));
+    live.deliver().await.unwrap();
+    assert_eq!(sent_since(&bench, 2).await.len(), sent.len());
+}
+
+#[tokio::test]
+async fn switched_off_the_mute_has_no_button_and_holds_nothing() {
+    let (bench, issues, taps) = alert_bench().await;
+    let no_mute = |config: String| {
+        let off = config.replace("mute_reaction = true", "mute_reaction = false");
+        assert_ne!(off, config);
+        off
+    };
+    let mut polls = bench.start_configured(issues.clone(), no_mute).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 0).await, [post(DEGRADED)]);
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 1).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+    // the server was not asked
+    assert!(bench.server.requests_to("/relations/").await.is_empty());
+}
+
+/// The state file with alert messages, as the image before this one reads it (its `State`,
+/// copied): it loads, and what it knows is as it was.
+#[tokio::test]
+async fn the_image_before_reads_the_state_file_with_alert_messages() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct StateBefore {
+        #[serde(default)]
+        last_alert_sent: std::collections::HashMap<String, chrono::DateTime<Utc>>,
+        #[serde(default)]
+        resolved_since: std::collections::HashMap<String, chrono::DateTime<Utc>>,
+        #[serde(default)]
+        parity_action: Option<String>,
+        #[serde(default)]
+        last_daily_report: Option<chrono::NaiveDate>,
+        #[serde(default)]
+        last_weekly_report: Option<u32>,
+        #[serde(default)]
+        prometheus_failures: u32,
+        #[serde(default)]
+        parity_syncing: bool,
+        #[serde(default)]
+        backups_ok: std::collections::HashSet<String>,
+        #[serde(default)]
+        backups_initialized: bool,
+    }
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[memory(91), degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    issues.set(&[memory(91)]);
+    bench.poll(&mut polls, LATER).await;
+    let raw = std::fs::read_to_string(bench.store.join("state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["alert_messages"][0]["event"], "$sent-1");
+    let before: StateBefore = serde_json::from_str(&raw).unwrap();
+    assert_eq!(before.last_alert_sent.len(), 2);
+    assert!(before.resolved_since.contains_key("array_degraded"));
+    assert_eq!(
+        before.last_daily_report,
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+    );
+    assert!(before.backups_initialized);
 }

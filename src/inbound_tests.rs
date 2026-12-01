@@ -64,6 +64,8 @@ async fn health_bot() -> Health {
         room_id: room(HOUSE).to_owned(),
         alert_room_id: room(HOUSE).to_owned(),
         client: bot.client.clone(),
+        bot: bot.clone(),
+        alerts: None,
         providers: Arc::new(Vec::new()),
     };
     let inbound = inbound(&bot, &ctx).start().await.unwrap();

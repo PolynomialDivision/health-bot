@@ -90,6 +90,17 @@ smart_realloc_warning = 100    # reallocated sector count before alert
 # Minimum seconds between repeated alerts for the same issue.
 # Default: 3600 (1 hour). Set to 0 to disable dedup (not recommended).
 cooldown_secs = 86400
+# An alert lives on one message: the alerts found in one check are one message,
+# each line edited to "✅ … (resolved after …)" once it is gone (quietly), and
+# repeats after the cooldown come as "🔁 Still active" in that message's thread.
+# false: every alert a message of its own, repeated as a new message, nothing
+# when it is resolved.
+one_message = true
+# 🔕 from an admin (admin_users) on an alert message mutes its repeats for 24
+# hours from the tap; taken back, they come again. Being resolved is still shown,
+# and the same alert raised anew later is a new message. The bot puts a 🔕 under
+# each alert message as a button. Only with one_message.
+mute_reaction = true
 
 # ── Backup jobs to monitor ────────────────────────────────────────────────────
 # Add one [[backups]] block per backup job.
