@@ -94,6 +94,12 @@ impl Polls {
         }
     }
 
+    /// The context the polls run in (tests change its state between polls).
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> &BotContext {
+        &self.ctx
+    }
+
     /// One poll at `now`, reported to `alive` for the status file: the round's outcome and
     /// when the daily report is due next.
     pub(crate) async fn round(&mut self, now: DateTime<Utc>, alive: &Alive) {

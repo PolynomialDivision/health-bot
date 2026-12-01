@@ -22,16 +22,16 @@ use crate::{
     state::State,
 };
 
-const HOUSE: &str = "!health:example.org";
+pub(crate) const HOUSE: &str = "!health:example.org";
 const DAILY: &str = "🩺 **Daily health report**";
 const WEEKLY: &str = "📊 **Weekly Summary: NAS**";
 
-fn utc(at: &str) -> DateTime<Utc> {
+pub(crate) fn utc(at: &str) -> DateTime<Utc> {
     at.parse().unwrap()
 }
 
 /// The server, always the same healthy answer: nothing to alert about.
-struct Healthy;
+pub(crate) struct Healthy;
 
 #[async_trait::async_trait]
 impl Provider for Healthy {
@@ -67,18 +67,18 @@ impl Provider for Healthy {
 
 /// The state file as the image before this one leaves it: the daily report's date, the
 /// weekly summary's ISO week (no year), the rest as a running bot has it.
-fn state_file(last_daily: &str, last_weekly: u32) -> String {
+pub(crate) fn state_file(last_daily: &str, last_weekly: u32) -> String {
     format!(
         r#"{{"last_alert_sent":{{}},"resolved_since":{{}},"parity_action":null,"last_daily_report":"{last_daily}","last_weekly_report":{last_weekly},"prometheus_failures":0,"parity_syncing":false,"backups_ok":[],"backups_initialized":true}}"#
     )
 }
 
 /// The bot in its room, its reports at 08:00 and on Mondays, in Berlin.
-struct Bench {
-    server: Homeserver,
-    bot: Bot,
-    store: PathBuf,
-    alive: Alive,
+pub(crate) struct Bench {
+    pub(crate) server: Homeserver,
+    pub(crate) bot: Bot,
+    pub(crate) store: PathBuf,
+    pub(crate) alive: Alive,
 }
 
 impl Drop for Bench {
@@ -89,13 +89,16 @@ impl Drop for Bench {
 
 impl Bench {
     /// The bot on a store whose state file is `state`.
-    async fn new(state: &str) -> Self {
+    pub(crate) async fn new(state: &str) -> Self {
         let server = Homeserver::new().await;
         let store = std::env::temp_dir().join(format!("health-schedule-{}", TransactionId::new()));
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join("state.json"), state).unwrap();
         let bot = server
-            .start_bot(&store, &security("allowed_rooms = \"all\""))
+            .start_bot(
+                &store,
+                &security("allowed_rooms = \"all\"\nadmin_users = [\"@admin:example.org\"]"),
+            )
             .await
             .unwrap();
         server.join(&bot, <&RoomId>::try_from(HOUSE).unwrap()).await;
@@ -110,14 +113,25 @@ impl Bench {
     }
 
     /// The bot as it starts: the state read from its file, a scheduler of its own (a restart).
-    async fn start(&self) -> Polls {
+    pub(crate) async fn start(&self) -> Polls {
         self.start_with(Healthy).await
     }
 
     /// [`Bench::start`] watching `provider`.
-    async fn start_with(&self, provider: impl Provider + 'static) -> Polls {
-        let config = include_str!("../config.example.toml")
-            .replace("weekly_summary_day = 0", "weekly_summary_day = 1");
+    pub(crate) async fn start_with(&self, provider: impl Provider + 'static) -> Polls {
+        self.start_configured(provider, |config| config).await
+    }
+
+    /// [`Bench::start_with`] on the example config as `edit` changes it.
+    pub(crate) async fn start_configured(
+        &self,
+        provider: impl Provider + 'static,
+        edit: impl FnOnce(String) -> String,
+    ) -> Polls {
+        let config = edit(
+            include_str!("../config.example.toml")
+                .replace("weekly_summary_day = 0", "weekly_summary_day = 1"),
+        );
         let config: Config = toml::from_str(&config).unwrap();
         let ctx = BotContext {
             config: Arc::new(config),
@@ -134,12 +148,12 @@ impl Bench {
     }
 
     /// One poll at `now`.
-    async fn poll(&self, polls: &mut Polls, now: &str) {
+    pub(crate) async fn poll(&self, polls: &mut Polls, now: &str) {
         polls.round(utc(now), &self.alive).await;
     }
 
     /// The first lines of what the bot sent, oldest first.
-    async fn sent(&self) -> Vec<String> {
+    pub(crate) async fn sent(&self) -> Vec<String> {
         self.server
             .sent()
             .await
@@ -156,7 +170,7 @@ impl Bench {
     }
 
     /// What the state file says now.
-    fn saved(&self) -> serde_json::Value {
+    pub(crate) fn saved(&self) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(self.store.join("state.json")).unwrap())
             .unwrap()
     }
