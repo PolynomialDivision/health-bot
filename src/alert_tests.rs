@@ -806,3 +806,178 @@ async fn the_alerts_command_lists_each_alert_of_a_bundled_message() {
         )
     );
 }
+
+/// The line of an alert muted by a 🔕 given at `given` (in the bot's zone, Berlin here).
+fn muted_line(polls: &Polls, given: chrono::DateTime<Utc>) -> String {
+    let until = given + crate::alerts::MUTED_FOR;
+    format!(
+        "  🔕 muted until {}",
+        polls.context().zone.local(until).format("%a %d %b %H:%M")
+    )
+}
+
+/// The answer to `!health alerts` with a 🔕 that was given `ago` when it was asked: `expect`
+/// made from that time (either side of the question, should a minute turn meanwhile).
+async fn alerts_answer_muted(
+    polls: &Polls,
+    ago: Duration,
+    expect: impl Fn(String) -> String,
+) -> (String, [String; 2]) {
+    let before = Utc::now() - ago;
+    let answer = alerts_answer(polls).await;
+    let after = Utc::now() - ago;
+    (
+        answer,
+        [
+            expect(muted_line(polls, before)),
+            expect(muted_line(polls, after)),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn the_alerts_command_shows_until_when_an_admins_mute_holds_in_the_bots_zone() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    taps.give("$sent-1", ADMIN, "🔕\u{fe0f}", Duration::hours(1));
+    // someone who is no admin, and the bot's own button: not counted, as for the repeats
+    taps.give("$sent-1", ALICE, "🔕", Duration::minutes(5));
+    taps.give("$sent-1", BOT_USER, "🔕", Duration::minutes(1));
+    let (answer, expected) = alerts_answer_muted(&polls, Duration::hours(1), |muted| {
+        format!("🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n{muted}")
+    })
+    .await;
+    assert!(
+        expected.contains(&answer),
+        "{answer:?} is none of {expected:?}"
+    );
+    // its cooldown over, still muted: listed (before, not at all)
+    sent_ago(&polls, 25).await;
+    let (answer, expected) = alerts_answer_muted(&polls, Duration::hours(1), |muted| {
+        format!("🔕 **Muted alerts**\n• Array degraded\n{muted}")
+    })
+    .await;
+    assert!(
+        expected.contains(&answer),
+        "{answer:?} is none of {expected:?}"
+    );
+    // the 🔕 taken back: as before
+    taps.take_back();
+    assert_eq!(alerts_answer(&polls).await, "✅ No muted alerts.");
+    // a 🔕 older than a day: over
+    taps.give(
+        "$sent-1",
+        ADMIN,
+        "🔕",
+        Duration::hours(24) + Duration::minutes(1),
+    );
+    assert_eq!(alerts_answer(&polls).await, "✅ No muted alerts.");
+}
+
+#[tokio::test]
+async fn the_alerts_command_shows_the_mute_of_each_message_on_its_alerts_only() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    issues.set(&[degraded(), memory(91)]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [post(MEMORY), button("$sent-3")],
+        "a message of its own"
+    );
+    sent_two_hours_ago(&polls).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    let before = Utc::now() - Duration::hours(1);
+    let answer = alerts_answer(&polls).await;
+    let after = Utc::now() - Duration::hours(1);
+    let (head, got) = entries(&answer);
+    assert_eq!(head, "🔕 **Muted alerts**");
+    let expected = |muted: String| -> std::collections::BTreeSet<String> {
+        [
+            format!("• Array degraded\n  ⏳ again in 1319 min\n{muted}"),
+            "• High memory usage\n  ⏳ again in 1319 min".to_owned(),
+        ]
+        .into()
+    };
+    assert!(
+        got == expected(muted_line(&polls, before)) || got == expected(muted_line(&polls, after)),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn the_alerts_command_says_when_the_server_cannot_tell_about_the_mutes() {
+    mxbot_common::testing::quick_retries();
+    let (bench, issues, taps) = alert_bench().await;
+    let away = bench.server.away().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    away.set(true);
+    assert_eq!(
+        alerts_answer(&polls).await,
+        "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n\
+         ⚠️ Could not read the 🔕 mutes just now."
+    );
+    // nothing it could guess from: as before, and the line
+    sent_ago(&polls, 25).await;
+    assert_eq!(
+        alerts_answer(&polls).await,
+        "✅ No muted alerts.\n⚠️ Could not read the 🔕 mutes just now."
+    );
+}
+
+#[tokio::test]
+async fn the_alerts_command_does_not_wait_long_for_a_server_that_does_not_answer() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    Mock::given(path_regex(r"/relations/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"chunk": []}))
+                .set_delay(std::time::Duration::from_secs(120)),
+        )
+        .with_priority(1)
+        .mount(bench.server.server().server())
+        .await;
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), alerts_answer(&polls))
+        .await
+        .expect("the command hangs");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(
+        answer,
+        "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n\
+         ⚠️ Could not read the 🔕 mutes just now."
+    );
+}
+
+#[tokio::test]
+async fn switched_off_the_alerts_command_asks_nothing_about_mutes() {
+    let (bench, issues, taps) = alert_bench().await;
+    let no_mute = |config: String| {
+        let off = config.replace("mute_reaction = true", "mute_reaction = false");
+        assert_ne!(off, config);
+        off
+    };
+    let mut polls = bench.start_configured(issues.clone(), no_mute).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    assert_eq!(
+        alerts_answer(&polls).await,
+        "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min"
+    );
+    assert!(bench.server.requests_to("/relations/").await.is_empty());
+}

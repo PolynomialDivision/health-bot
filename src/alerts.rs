@@ -342,6 +342,36 @@ async fn muted(ctx: &BotContext, room: &RoomId, event: &EventId, now: DateTime<U
     }
 }
 
+/// Until when each alert (its code) is muted at `now` by an admin's 🔕 on its message: the same
+/// [`muted`] as for the repeats, a question to the server per alert message with an active
+/// alert. `None` when the server could not say for one of them. Nothing is asked, and nothing
+/// is muted, when 🔕 is switched off.
+pub async fn muted_until(
+    ctx: &BotContext,
+    now: DateTime<Utc>,
+) -> Option<HashMap<String, DateTime<Utc>>> {
+    let mut until = HashMap::new();
+    if ctx.alerts.is_none() || !ctx.config.alerts.mutes() {
+        return Some(until);
+    }
+    let messages = ctx.state.read(|state| state.alert_messages.clone());
+    for message in messages.iter().filter(|m| !m.is_resolved()) {
+        let Some(event) = &message.event else {
+            continue;
+        };
+        match muted(ctx, &message.room, event, now).await {
+            Mute::No => {}
+            Mute::Until(at) => {
+                for line in message.lines.iter().filter(|l| l.resolved.is_none()) {
+                    until.insert(line.code.clone(), at);
+                }
+            }
+            Mute::Unsure => return None,
+        }
+    }
+    Some(until)
+}
+
 /// [`process_alerts`] with the alerts on one message each round: the lines whose issue was
 /// forgotten (`forgotten`: since when gone) are edited to resolved, the `due` alerts that are
 /// on a message already are repeated in its thread (unless muted), the others are a new

@@ -226,7 +226,10 @@ The alerts one check finds are one message (critical ones first). When an issue 
 gone for 30 minutes, its line is edited to `✅ … (resolved after …)`; the edit notifies
 nobody. After the cooldown an alert that is still there is repeated as `🔁 Still active` in
 that message's thread. An admin's 🔕 on the message (the bot puts one there as a button)
-mutes those repeats for 24 hours; taken back, they come again. `[alerts] one_message = false`
+mutes those repeats for 24 hours; taken back, they come again. `!health alerts` lists each
+muted alert with `🔕 muted until <day date time>` (in the bot's zone), also once its cooldown is
+over; when the server does not say within 5 seconds, the answer ends with `⚠️ Could not read
+the 🔕 mutes just now.` and shows the cooldowns only. `[alerts] one_message = false`
 gives every alert a message of its own again (repeated as a new message, nothing when it is
 resolved), `mute_reaction = false` drops the 🔕.
 
