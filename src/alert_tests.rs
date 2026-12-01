@@ -718,3 +718,91 @@ async fn the_image_before_reads_the_state_file_with_alert_messages() {
     );
     assert!(before.backups_initialized);
 }
+
+// ── What `!health alerts` answers ───────────────────────────────────────────────
+
+/// The answer to `!health alerts` now.
+async fn alerts_answer(polls: &Polls) -> String {
+    crate::commands::handle(polls.context(), crate::commands::Sub::Alerts)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The alerts were last sent two hours and half a minute ago: 1319 minutes of their cooldown
+/// (a day in the example config) are left.
+async fn sent_two_hours_ago(polls: &Polls) {
+    let at = Utc::now() - Duration::hours(2) - Duration::seconds(30);
+    polls
+        .context()
+        .state
+        .change(|state| {
+            for sent in state.last_alert_sent.values_mut() {
+                *sent = at;
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// The entries of an answer (a `•` line and the lines under it), in any order: the alerts come
+/// in the order of a map.
+fn entries(answer: &str) -> (String, std::collections::BTreeSet<String>) {
+    let mut lines = answer.lines();
+    let head = lines.next().unwrap_or_default().to_owned();
+    let mut entries = Vec::new();
+    for line in lines {
+        if line.starts_with('•') || entries.is_empty() {
+            entries.push(line.to_owned());
+        } else {
+            let last: &mut String = entries.last_mut().unwrap();
+            last.push('\n');
+            last.push_str(line);
+        }
+    }
+    (head, entries.into_iter().collect())
+}
+
+#[tokio::test]
+async fn the_alerts_command_without_an_alert_says_so() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(alerts_answer(&polls).await, "✅ No active alerts.");
+}
+
+#[tokio::test]
+async fn the_alerts_command_lists_an_alert_with_the_rest_of_its_cooldown() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    assert_eq!(
+        alerts_answer(&polls).await,
+        "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min"
+    );
+    // its cooldown over: none
+    sent_ago(&polls, 25).await;
+    assert_eq!(alerts_answer(&polls).await, "✅ No muted alerts.");
+}
+
+#[tokio::test]
+async fn the_alerts_command_lists_each_alert_of_a_bundled_message() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[memory(91), degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_two_hours_ago(&polls).await;
+    assert_eq!(
+        entries(&alerts_answer(&polls).await),
+        (
+            "🔕 **Muted alerts**".to_owned(),
+            [
+                "• Array degraded\n  ⏳ again in 1319 min".to_owned(),
+                "• High memory usage\n  ⏳ again in 1319 min".to_owned(),
+            ]
+            .into()
+        )
+    );
+}
