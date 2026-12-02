@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Datelike, Utc};
 use mxbot_common::{
     clock::Tz,
+    format::Text,
     persist::NotSaved,
     schedule::{Delivery, Job, Ledger, Outcome, Rule, Runner, Slot},
     send::{Occurrence, SendKey},
@@ -104,11 +105,11 @@ impl Polls {
     /// when the daily report is due next.
     pub(crate) async fn round(&mut self, now: DateTime<Utc>, alive: &Alive) {
         let ctx = &self.ctx;
-        let (mut round, snapshot) = tick(ctx).await;
+        let (mut round, snapshot, monitoring) = tick(ctx).await;
         let unraid = snapshot.as_ref().and_then(|s| s.data.as_unraid());
         let ledger = Reports::new(ctx);
         let local = now.with_timezone(&ctx.zone.tz());
-        let mut daily = |slot: Slot| send_daily(ctx, unraid, local, slot);
+        let mut daily = |slot: Slot| send_daily(ctx, unraid, monitoring.as_ref(), local, slot);
         let polled = self.daily.poll(&ledger, now, &mut daily).await;
         // without a snapshot the round already says why
         if let (Some(_), Some((_, Outcome::RetryIn(_)))) = (unraid, &polled.ran) {
@@ -197,6 +198,10 @@ struct PromRead {
     answered: bool,
     /// The groups its firing data-source alerts blind (`blinds`).
     blinds: Vec<String>,
+    /// Whether it evaluates its rules (its Watchdog fresh, or never seen).
+    evaluating: bool,
+    /// Its firing `info` alerts, for the daily report.
+    info: Vec<crate::state::Detail>,
 }
 
 /// Prometheus' firing alerts, read on their own (also when the host's snapshot fails), and
@@ -230,6 +235,7 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
             let mut read = PromRead {
                 answered: true,
                 seen: true,
+                evaluating: true,
                 ..PromRead::default()
             };
             if watchdog != prometheus::Watchdog::Fresh {
@@ -239,6 +245,7 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                         "Prometheus answers without a fresh Watchdog: its alerts are held"
                     );
                     read.seen = false;
+                    read.evaluating = false;
                     if (now - last).num_seconds() >= prometheus::WATCHDOG_STALE_SECS {
                         read.issues.push(prometheus::not_evaluating(last, now));
                     }
@@ -251,6 +258,9 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                 }
             }
             for alert in firing {
+                if alert.issue.level == IssueLevel::Info {
+                    read.info.push(alert.detail.clone());
+                }
                 read.blinds.extend(alert.blinds.iter().cloned());
                 read.details.insert(alert.issue.code.clone(), alert.detail);
                 read.issues.push(alert.issue);
@@ -310,13 +320,18 @@ impl Round {
 
 /// One poll of the host and Prometheus: alerts, parity and backup events. Returns how it went
 /// and the snapshot, if one was taken (the reports are made from it).
-async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
+async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Monitoring>) {
     let provider = match ctx.providers.first() {
         Some(p) => p,
-        None => return (Round::Idle, None),
+        None => return (Round::Idle, None, None),
     };
 
     let prom = prometheus_issues(ctx).await;
+    let monitoring = ctx
+        .config
+        .prometheus
+        .as_ref()
+        .map(|_| Monitoring::of(ctx, &prom));
     let (prom_issues, details, prom_seen) = (prom.issues, prom.details, prom.seen);
     let mut round = Round::Done;
     if !prom.answered && ctx.config.prometheus.is_some() {
@@ -344,12 +359,12 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
             let server = &ctx.config.unraid.name;
             alerts::process_alerts(ctx, &issues, &details, server, &host_unknown).await;
             round.problem(format!("snapshot collection failed: {e:#}"));
-            return (round, None);
+            return (round, None, monitoring);
         }
     };
 
     let Some(unraid) = snap.data.as_unraid() else {
-        return (Round::Idle, None);
+        return (Round::Idle, None, monitoring);
     };
 
     // Process alerts (dedup inside), the firing Prometheus alerts with them: one call, because
@@ -376,7 +391,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
     notify_parity_events(ctx, unraid).await;
     notify_backup_events(ctx, unraid).await;
 
-    (round, Some(snap))
+    (round, Some(snap), monitoring)
 }
 
 /// The codes on alert messages whose group one of `blinds` covers.
@@ -396,6 +411,68 @@ fn blinded_codes(ctx: &BotContext, blinds: &[String]) -> std::collections::HashS
             .map(|line| line.code.clone())
             .collect()
     })
+}
+
+/// What the daily report says about the monitoring (plan 6.9): one line from the round's read
+/// of Prometheus, and its `info` alerts (never a message of their own).
+pub(crate) struct Monitoring {
+    line: String,
+    info: Vec<crate::state::Detail>,
+}
+
+impl Monitoring {
+    fn of(ctx: &BotContext, read: &PromRead) -> Self {
+        let open = read
+            .issues
+            .iter()
+            .filter(|i| i.code.starts_with("prometheus:") && i.level != IssueLevel::Info)
+            .count();
+        let held = ctx.state.read(|s| {
+            s.quiets
+                .iter()
+                .filter(|q| q.ended.is_none())
+                .flat_map(|q| &q.held)
+                .filter(|l| l.resolved.is_none())
+                .count()
+        });
+        let alerts = |n: usize| match n {
+            1 => "1 alert".to_owned(),
+            n => format!("{n} alerts"),
+        };
+        let line = match (read.answered, read.evaluating) {
+            (false, _) => "Prometheus not reachable, its alerts are not seen".to_owned(),
+            (true, false) => "Prometheus answers but evaluates no rules".to_owned(),
+            (true, true) => {
+                let mut line = format!("Prometheus reachable, {} open", alerts(open));
+                if held > 0 {
+                    line.push_str(&format!(", {held} held by a quiet"));
+                }
+                line
+            }
+        };
+        Self {
+            line,
+            info: read.info.clone(),
+        }
+    }
+
+    /// Its lines under the report.
+    fn append_to(&self, text: Text) -> Text {
+        let mut text = text
+            .markup("\n\n📡 **Monitoring**: ")
+            .push(self.line.clone());
+        for info in &self.info {
+            text = text
+                .markup("\nℹ️ ")
+                .bold(
+                    info.subject
+                        .clone()
+                        .unwrap_or_else(|| "Prometheus".to_owned()),
+                )
+                .push(format!(": {}", info.summary));
+        }
+        text
+    }
 }
 
 const SSH_UNAVAILABLE: &str = "ssh_unavailable";
@@ -431,6 +508,7 @@ fn unread_smart(unread_disks: &[String], code: &str) -> bool {
 async fn send_daily(
     ctx: &BotContext,
     unraid: Option<&UnraidSnapshot>,
+    monitoring: Option<&Monitoring>,
     local: DateTime<Tz>,
     slot: Slot,
 ) -> Outcome {
@@ -438,11 +516,16 @@ async fn send_daily(
         return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing daily health report");
-    let report = reports::daily_report(unraid, &local);
+    let report = Text::new().trusted_markup(reports::daily_report(unraid, &local));
+    let report = match monitoring {
+        Some(monitoring) => monitoring.append_to(report),
+        None => report,
+    };
     // Recorded only once it is out: a failed send is tried again at the next poll, under the
     // slot's key (a stop before it was recorded sends no second report either).
     let key = SendKey::new("health:daily", Occurrence::id(slot.key()));
-    match alerts::send_to_room(ctx, &ctx.room_id, &report, &key).await {
+    let report = crate::format::message(report);
+    match alerts::post_to_room(ctx, &ctx.room_id, &report, &key).await {
         Ok(()) => Outcome::Done,
         Err(e) => {
             error!("Failed to send the daily report: {e}");

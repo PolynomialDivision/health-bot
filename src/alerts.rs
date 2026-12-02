@@ -346,7 +346,7 @@ pub async fn send_to_room(
 }
 
 /// [`send_to_room`] for a message that is made already.
-async fn post_to_room(
+pub async fn post_to_room(
     ctx: &BotContext,
     room_id: &OwnedRoomId,
     message: &mxbot_common::format::Message,

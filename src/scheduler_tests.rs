@@ -434,3 +434,54 @@ async fn a_report_sent_again_after_a_stop_before_it_was_kept_is_one_message() {
     made.dedup();
     assert_eq!(made.len(), 2, "{made:?}");
 }
+
+/// Plan 6.9: the daily report ends with a monitoring line from the round's read of Prometheus,
+/// and the `info` alerts, which are never a message of their own.
+#[tokio::test]
+async fn the_daily_report_says_how_the_monitoring_is_and_lists_the_info_alerts() {
+    use crate::alert_tests::{fixture_alert, FakePrometheus};
+    let bench = Bench::new(&state_file("2026-11-30", 49)).await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench.start_configured(Healthy, prometheus.config()).await;
+    let info = serde_json::json!({
+        "labels": {"alertname": "PortSlow", "severity": "info", "switch": "sw-example"},
+        "annotations": {"summary": "links at 100 Mbit/s for a week", "subject": "sw-example port 3"},
+        "state": "firing", "activeAt": "2026-11-24T07:00:00Z", "value": "1e+00"
+    });
+    prometheus.firing_raw(vec![
+        fixture_alert("ServiceDown"),
+        fixture_alert("Watchdog"),
+        info,
+    ]);
+    bench.poll(&mut polls, "2026-12-01T07:00:00Z").await;
+    let daily = |bench_sent: Vec<mxbot_common::testing::Sent>| {
+        bench_sent
+            .into_iter()
+            .map(|s| s.body().to_owned())
+            .find(|body| body.starts_with(DAILY))
+            .unwrap()
+    };
+    let report = daily(bench.server.sent().await);
+    assert!(
+        report.ends_with(
+            "\n\n📡 **Monitoring**: Prometheus reachable, 1 alert open\n\
+             ℹ️ **sw-example port 3**: links at 100 Mbit/s for a week"
+        ),
+        "{report}"
+    );
+    // the next day, Prometheus down
+    prometheus.down();
+    bench.poll(&mut polls, "2026-12-02T07:00:00Z").await;
+    let sent = bench.server.sent().await;
+    let report = sent
+        .iter()
+        .map(|s| s.body().to_owned())
+        .filter(|body| body.starts_with(DAILY))
+        .last()
+        .unwrap();
+    assert!(
+        report
+            .ends_with("\n\n📡 **Monitoring**: Prometheus not reachable, its alerts are not seen"),
+        "{report}"
+    );
+}
