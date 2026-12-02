@@ -59,16 +59,28 @@ pub enum Watchdog {
     Missing,
 }
 
-/// The Watchdog taken out of `alerts`, and what it says at `now`.
-pub fn take_watchdog(alerts: &mut Vec<Alert>, now: DateTime<Utc>) -> Watchdog {
+/// How long after Prometheus (re)started its alerts are not trusted to have ended: an alert with
+/// a `for:` waits as pending again for up to 10 minutes (`--rules.alert.for-grace-period`).
+pub const RESTART_HOLD_SECS: i64 = 15 * 60;
+
+/// The Watchdog taken out of `alerts`, what it says at `now`, and since when it fires (when
+/// Prometheus started evaluating: a rule without `for:` starts anew with Prometheus).
+pub fn take_watchdog(
+    alerts: &mut Vec<Alert>,
+    now: DateTime<Utc>,
+) -> (Watchdog, Option<DateTime<Utc>>) {
     let prefix = format!("prometheus:{WATCHDOG}:");
     let Some(at) = alerts
         .iter()
         .position(|a| a.issue.code.starts_with(&prefix))
     else {
-        return Watchdog::Missing;
+        return (Watchdog::Missing, None);
     };
     let watchdog = alerts.remove(at);
+    (state_of(&watchdog, now), watchdog.detail.since)
+}
+
+fn state_of(watchdog: &Alert, now: DateTime<Utc>) -> Watchdog {
     // a value that is a time (after 2001) is when the rule was evaluated
     match watchdog.value {
         Some(value) if value > 1e9 => {

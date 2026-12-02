@@ -155,11 +155,26 @@ impl AlertMessage {
         self.lines.iter().all(|line| line.resolved.is_some())
     }
 
+    /// Whether one of its alerts can still be repeated (active, and no event): what the 🔕
+    /// button is for.
+    pub fn repeatable(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.resolved.is_none() && !line.is_event())
+    }
+
     /// The alert of `code` on it that is not resolved yet.
     pub fn active(&self, code: &str) -> Option<&AlertLine> {
         self.lines
             .iter()
             .find(|line| line.code == code && line.resolved.is_none())
+    }
+}
+
+impl AlertLine {
+    /// A `kind: event` alert: shown once, never edited to resolved, never repeated.
+    pub fn is_event(&self) -> bool {
+        self.detail.as_ref().is_some_and(|d| d.event)
     }
 }
 
@@ -180,7 +195,8 @@ impl State {
     }
 
     /// Forget the cooldown of issues that are gone, so one that comes back later is reported
-    /// right away: once it has been gone for `RESOLVE_GRACE_MINUTES`. An issue that comes and
+    /// right away: once it has been gone for its alert's `settle`, or else for
+    /// `RESOLVE_GRACE_MINUTES`. An issue that comes and
     /// goes from poll to poll (a container in a restart loop, a disk at its temperature limit,
     /// a flapping Prometheus alert, a shaky SSH connection) is reported once per cooldown, not
     /// on every return. `unknown`: codes this round could not see (a source that failed to
@@ -193,7 +209,16 @@ impl State {
         unknown: &dyn Fn(&str) -> bool,
         now: DateTime<Utc>,
     ) -> HashMap<String, DateTime<Utc>> {
-        let grace = chrono::Duration::minutes(RESOLVE_GRACE_MINUTES);
+        let default = chrono::Duration::minutes(RESOLVE_GRACE_MINUTES);
+        let settle: HashMap<String, chrono::Duration> = self
+            .alert_messages
+            .iter()
+            .flat_map(|message| &message.lines)
+            .filter_map(|line| {
+                let secs = line.detail.as_ref()?.settle_secs?;
+                Some((line.code.clone(), chrono::Duration::seconds(secs.max(0))))
+            })
+            .collect();
         let resolved_since = &mut self.resolved_since;
         let mut forgotten = HashMap::new();
         self.last_alert_sent.retain(|code, _| {
@@ -205,6 +230,7 @@ impl State {
                 return true;
             }
             let since = *resolved_since.entry(code.clone()).or_insert(now);
+            let grace = settle.get(code).copied().unwrap_or(default);
             if now.signed_duration_since(since) >= grace {
                 resolved_since.remove(code);
                 forgotten.insert(code.clone(), since);

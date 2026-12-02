@@ -1125,6 +1125,16 @@ fn alerts_json(names: &[&str]) -> String {
 }
 
 const WIKI: &str = "🔴 **NAS**: wiki does not answer: for 5 minutes";
+
+/// "since …" of an alert active since `active_at`, on the first alert message as raised now.
+fn since(polls: &Polls, active_at: &str) -> String {
+    let raised = polls.context().state.read(|s| s.alert_messages[0].raised);
+    let label =
+        crate::alerts::since_label(active_at.parse().unwrap(), raised, polls.context().zone);
+    format!("since {label}")
+}
+
+const AP_SINCE: &str = "2026-12-01T13:32:10.123456789Z";
 const AP_HEAD: &str = "🟡 **ap-example**: uplink at 100 Mbit/s instead of 1 Gbit/s";
 const AP_LINES: &str = "Every client of this access point shares that link. Connected to sw-example port 7.\n\
     Possible causes: a cable or plug with a broken wire pair; the switch port negotiated down after a re-plug.\n\
@@ -1148,7 +1158,8 @@ async fn prometheus_alerts_read_with_their_subject_and_info_is_no_message() {
         sends(&bench, 0).await,
         [
             post(&format!(
-                "{WIKI}\n\n{AP_HEAD}, since Tue 01 Dec 14:32\n{AP_LINES}"
+                "{WIKI}\n\n{AP_HEAD}, {}\n{AP_LINES}",
+                since(&polls, AP_SINCE)
             )),
             button("$sent-1")
         ]
@@ -1303,4 +1314,113 @@ async fn before_a_watchdog_was_seen_an_empty_answer_resolves_as_before() {
         ]
     );
     assert_eq!(bench.saved().get("watchdog_seen"), None);
+}
+
+// ── Events and settle ───────────────────────────────────────────────────────────
+
+/// The fixture's Watchdog, firing since `ago` (Prometheus started then).
+fn watchdog_since(ago: Duration) -> Value {
+    let mut watchdog = fixture_alert("Watchdog");
+    watchdog["activeAt"] = json!((Utc::now() - ago).to_rfc3339());
+    watchdog
+}
+
+/// Plan 6.5: a `kind: event` alert (a restart) is shown once, without a 🔕 (it never
+/// repeats), never repeated, never edited to resolved; once over, the next is a new message.
+#[tokio::test]
+async fn an_event_is_shown_once_never_repeated_and_never_resolved() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["SwitchRestarted", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    let restarted = format!(
+        "🟡 **sw-example**: sw-example has restarted, {}\n\
+         sw-example has been up for 3m only.",
+        since(&polls, "2026-12-01T13:40:00Z")
+    );
+    assert_eq!(sends(&bench, 0).await, [post(&restarted)]);
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 1).await, [], "never repeated");
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 1).await, [], "never edited to resolved");
+    assert!(bench.saved()["last_alert_sent"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    prometheus.firing(&["SwitchRestarted", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 1).await, [post(&restarted)]);
+}
+
+/// Plan 6.5: each alert is resolved after its own `settle` (the default grace without one).
+#[tokio::test]
+async fn each_alert_settles_after_its_own_time() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    let mut wiki = fixture_alert("ServiceDown");
+    wiki["annotations"]["settle"] = json!("5m");
+    prometheus.firing_raw(vec![
+        wiki,
+        fixture_alert("ApUplinkDowngraded"),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    // gone for 6 minutes: past 5m, not past the access point's 30m
+    lasted(&polls, Duration::minutes(180), Duration::minutes(6)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit(
+            "$sent-1",
+            &format!(
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 2h 54m)\n\n\
+                 {AP_HEAD}, {}\n{AP_LINES}",
+                since(&polls, AP_SINCE)
+            )
+        )]
+    );
+}
+
+/// For 15 minutes after Prometheus started (its Watchdog's activeAt) an alert that is gone
+/// is held: one with a `for:` is pending again, not over.
+#[tokio::test]
+async fn after_prometheus_restarted_nothing_ends_for_a_while() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    prometheus.firing_raw(vec![watchdog_since(Duration::minutes(5))]);
+    bench.poll(&mut polls, LATER).await;
+    gone_past_grace(&polls).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+    prometheus.firing_raw(vec![watchdog_since(Duration::minutes(16))]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            edit(
+                "$sent-1",
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
+            ),
+            taken_back("$sent-2")
+        ]
+    );
 }

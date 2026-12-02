@@ -79,12 +79,16 @@ pub async fn process_alerts(
         .iter()
         .filter(|i| i.level == IssueLevel::Warning)
         .collect();
+    // an event (kind: event) is shown once: never repeated while it lasts
+    let event = |code: &str| details.get(code).is_some_and(|d| d.event);
     let due: Vec<&HealthIssue> = criticals
         .into_iter()
         .chain(warnings)
         .filter(|issue| {
-            ctx.state
-                .read(|state| state.should_send_alert(&issue.code, cooldown))
+            ctx.state.read(|state| {
+                state.should_send_alert(&issue.code, cooldown)
+                    && !(event(&issue.code) && state.last_alert_sent.contains_key(&issue.code))
+            })
         })
         .collect();
 
@@ -241,7 +245,7 @@ impl live::Source for AlertMessages {
         if purpose == Purpose::Post && message.is_resolved() {
             return None;
         }
-        let buttons: &[&str] = match self.mute && !message.is_resolved() {
+        let buttons: &[&str] = match self.mute && message.repeatable() {
             true => &[MUTE],
             false => &[],
         };
@@ -356,7 +360,9 @@ fn several_lines(pieces: &[Piece]) -> bool {
 /// 📈 [<title>](<grafana_url><dashboard>&from=…&to=now)
 /// ```
 fn entry(line: &AlertLine, raised: DateTime<Utc>, zone: Zone) -> Vec<Piece> {
-    let resolved_after = line.resolved.map(|gone| {
+    // an event reads as it was raised, also once it is over
+    let resolved = line.resolved.filter(|_| !line.is_event());
+    let resolved_after = resolved.map(|gone| {
         let lasted = gone.signed_duration_since(raised).num_seconds().max(0) as u64;
         format::duration_human(lasted)
     });
@@ -410,7 +416,7 @@ fn entry(line: &AlertLine, raised: DateTime<Utc>, zone: Zone) -> Vec<Piece> {
 }
 
 /// `since` in the bot's zone: the time on the day the message was raised, the day too before.
-fn since_label(since: DateTime<Utc>, raised: DateTime<Utc>, zone: Zone) -> String {
+pub(crate) fn since_label(since: DateTime<Utc>, raised: DateTime<Utc>, zone: Zone) -> String {
     let (since, raised) = (zone.local(since), zone.local(raised));
     match since.date() == raised.date() {
         true => since.format("%H:%M").to_string(),
@@ -558,11 +564,12 @@ async fn on_one_message(
             let alerted = state.last_alert_sent.clone();
             let mut edited = Vec::new();
             for message in &mut state.alert_messages {
+                // an event's line stays as it was raised: nothing to edit for it
                 let mut changed = false;
                 for line in &mut message.lines {
                     if line.resolved.is_none() && !alerted.contains_key(&line.code) {
                         line.resolved = Some(forgotten.get(&line.code).copied().unwrap_or(now));
-                        changed = true;
+                        changed |= !line.is_event();
                     }
                 }
                 if changed {

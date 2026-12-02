@@ -213,7 +213,7 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
     match prometheus::firing(&prom.url, timeout, grafana).await {
         Ok(mut firing) => {
             let now = Utc::now();
-            let watchdog = prometheus::take_watchdog(&mut firing, now);
+            let (watchdog, started) = prometheus::take_watchdog(&mut firing, now);
             let last_seen = ctx
                 .state
                 .change(|state| {
@@ -240,6 +240,12 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                     if (now - last).num_seconds() >= prometheus::WATCHDOG_STALE_SECS {
                         read.issues.push(prometheus::not_evaluating(last, now));
                     }
+                }
+            }
+            // just (re)started: an alert with a `for:` is pending again for a while, not over
+            if let Some(started) = started.filter(|_| watchdog == prometheus::Watchdog::Fresh) {
+                if (now - started).num_seconds() < prometheus::RESTART_HOLD_SECS {
+                    read.seen = false;
                 }
             }
             for alert in firing {
