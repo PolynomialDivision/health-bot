@@ -46,6 +46,8 @@ pub fn covers(prefix: &str, group: &str) -> bool {
 pub const MUTE: &str = "🔕";
 /// How long a 🔕 mutes, from when it was given.
 pub const MUTED_FOR: chrono::Duration = chrono::Duration::hours(24);
+/// With `mute_until_resolved`: until the message is resolved, at most this long.
+pub const MUTED_AT_MOST: chrono::Duration = chrono::Duration::days(7);
 /// How long a resolved alert message is kept in the state file (its edit is long out by then).
 const KEEP_RESOLVED: chrono::Duration = chrono::Duration::days(7);
 /// The live message of an alert message's repeat in its thread: its name and this.
@@ -833,7 +835,7 @@ async fn muted(ctx: &BotContext, room: &RoomId, event: &EventId, now: DateTime<U
         })
         .filter_map(|tap| DateTime::from_timestamp_millis(i64::from(tap.at.0)))
         .max();
-    match newest.map(|at| at + MUTED_FOR) {
+    match newest.map(|at| at + ctx.config.alerts.muted_for()) {
         Some(until) if now < until => Mute::Until(until),
         _ => Mute::No,
     }

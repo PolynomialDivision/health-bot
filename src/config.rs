@@ -272,12 +272,24 @@ pub struct AlertsConfig {
     /// `one_message`.
     #[serde(default = "yes")]
     pub resolved_notice: bool,
+    /// 🔕 mutes a message's repeats until it is resolved, at most 7 days from the tap
+    /// (decision D3); off: for 24 hours from the tap, as before.
+    #[serde(default)]
+    pub mute_until_resolved: bool,
 }
 
 impl AlertsConfig {
     /// Whether 🔕 mutes (it needs the alert message).
     pub fn mutes(&self) -> bool {
         self.one_message && self.mute_reaction
+    }
+
+    /// How long a 🔕 mutes from the tap (a resolved message repeats nothing anyway).
+    pub fn muted_for(&self) -> chrono::Duration {
+        match self.mute_until_resolved {
+            true => crate::alerts::MUTED_AT_MOST,
+            false => crate::alerts::MUTED_FOR,
+        }
     }
 }
 
@@ -288,6 +300,7 @@ impl Default for AlertsConfig {
             one_message: yes(),
             mute_reaction: yes(),
             resolved_notice: yes(),
+            mute_until_resolved: false,
         }
     }
 }
@@ -401,6 +414,13 @@ mod tests {
         assert!(!off.one_message && !off.mutes());
         let no_mute = with("mute_reaction = false");
         assert!(no_mute.one_message && !no_mute.mutes());
+        // decision D3 open: 24 hours unless asked otherwise
+        assert_eq!(with("").muted_for(), chrono::Duration::hours(24));
+        assert_eq!(
+            with("mute_until_resolved = true").muted_for(),
+            chrono::Duration::days(7)
+        );
+        assert!(with("").resolved_notice && !with("resolved_notice = false").resolved_notice);
         assert_eq!(with("").cooldown_secs, 86400);
     }
 

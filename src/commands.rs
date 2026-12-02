@@ -193,7 +193,10 @@ async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
             }
             if let Some(until) = muted {
                 let until = ctx.zone.local(*until).format("%a %d %b %H:%M");
-                lines.push(format!("  🔕 muted until {until}"));
+                lines.push(match ctx.config.alerts.mute_until_resolved {
+                    true => format!("  🔕 muted until resolved, at most until {until}"),
+                    false => format!("  🔕 muted until {until}"),
+                });
             }
         }
     }

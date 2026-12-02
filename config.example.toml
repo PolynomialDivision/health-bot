@@ -105,6 +105,9 @@ mute_reaction = true
 # after …)" notice in its message's thread once it is resolved (the edit of the
 # line notifies nobody). Only with one_message.
 resolved_notice = true
+# true: 🔕 mutes the message's repeats until it is resolved, at most 7 days from
+# the tap; false (default): for 24 hours from the tap.
+# mute_until_resolved = false
 
 # ── Links under an alert ──────────────────────────────────────────────────────
 # A Prometheus alert whose rule has a `dashboard` annotation (a path such as

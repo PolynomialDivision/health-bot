@@ -1835,3 +1835,47 @@ async fn a_critical_or_repeated_alert_resolved_is_also_a_notice_in_the_thread() 
     assert_eq!(notice.content["msgtype"], "m.notice");
     assert_eq!(notice.content["m.mentions"], json!({}));
 }
+
+// ── 🔕 until resolved (D3) ──────────────────────────────────────────────────────
+
+/// With `mute_until_resolved`, a 🔕 holds the repeats past a day, up to 7 days from the tap,
+/// and `!health alerts` says so.
+#[tokio::test]
+async fn with_mute_until_resolved_a_mute_holds_up_to_a_week() {
+    let (bench, issues, taps) = alert_bench().await;
+    let until_resolved = |config: String| {
+        let on = config.replace(
+            "# mute_until_resolved = false",
+            "mute_until_resolved = true",
+        );
+        assert_ne!(on, config);
+        on.replace("resolved_notice = true", "resolved_notice = false")
+    };
+    let mut polls = bench.start_configured(issues.clone(), until_resolved).await;
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(30));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, [], "held past a day");
+    let answer = alerts_answer(&polls).await;
+    assert!(
+        answer.contains("\n  🔕 muted until resolved, at most until "),
+        "{answer}"
+    );
+    taps.take_back();
+    taps.give(
+        "$sent-1",
+        ADMIN,
+        "🔕",
+        Duration::days(7) + Duration::minutes(1),
+    );
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+}
