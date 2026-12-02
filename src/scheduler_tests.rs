@@ -476,8 +476,7 @@ async fn the_daily_report_says_how_the_monitoring_is_and_lists_the_info_alerts()
     let report = sent
         .iter()
         .map(|s| s.body().to_owned())
-        .filter(|body| body.starts_with(DAILY))
-        .last()
+        .rfind(|body| body.starts_with(DAILY))
         .unwrap();
     assert!(
         report
