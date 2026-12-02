@@ -31,6 +31,17 @@ use crate::{
 /// The Prometheus alerts' annotations by code (host issues have none).
 pub type Details = HashMap<String, Detail>;
 
+/// Whether the group prefix `prefix` (from `blinds`, or a quiet's scope) covers `group`:
+/// `ap` covers `ap` and `ap/x`, `switch/a` covers `switch/a` but not `switch/ab`.
+pub fn covers(prefix: &str, group: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    !prefix.is_empty()
+        && (group == prefix
+            || group
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// The reaction that mutes an alert message's repeats, and the bot's button for it.
 pub const MUTE: &str = "🔕";
 /// How long a 🔕 mutes, from when it was given.
@@ -804,6 +815,18 @@ mod tests {
             .iter()
             .find(|a| a.issue.code.starts_with(&format!("prometheus:{name}:")))
             .unwrap()
+    }
+
+    #[test]
+    fn a_prefix_covers_its_group_and_what_is_under_it() {
+        assert!(covers("ap", "ap"));
+        assert!(covers("ap", "ap/ap-example"));
+        assert!(covers("ap/", "ap/ap-example"));
+        assert!(covers("switch/sw-a", "switch/sw-a"));
+        assert!(!covers("switch/sw-a", "switch/sw-ab"));
+        assert!(!covers("ap", "apx"));
+        assert!(!covers("", "ap"));
+        assert!(!covers("wan", "router"));
     }
 
     /// Plan section 6: the owner's case, from the annotations of a fixture alert.

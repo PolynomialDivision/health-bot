@@ -195,6 +195,8 @@ struct PromRead {
     seen: bool,
     /// Whether it answered at all.
     answered: bool,
+    /// The groups its firing data-source alerts blind (`blinds`).
+    blinds: Vec<String>,
 }
 
 /// Prometheus' firing alerts, read on their own (also when the host's snapshot fails), and
@@ -249,6 +251,7 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                 }
             }
             for alert in firing {
+                read.blinds.extend(alert.blinds.iter().cloned());
                 read.details.insert(alert.issue.code.clone(), alert.detail);
                 read.issues.push(alert.issue);
             }
@@ -319,8 +322,12 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
     if !prom.answered && ctx.config.prometheus.is_some() {
         round.problem("Prometheus alerts not read");
     }
-    // A source that did not answer leaves its codes' cooldowns as they are (process_alerts).
-    let prom_unknown = move |code: &str| !prom_seen && code.starts_with("prometheus:");
+    // A source that did not answer leaves its codes' cooldowns as they are (process_alerts),
+    // and so does a group a firing data-source alert blinds (`blinds`: its data is missing,
+    // which is not the fault being gone).
+    let blinded = blinded_codes(ctx, &prom.blinds);
+    let prom_unknown =
+        move |code: &str| (!prom_seen && code.starts_with("prometheus:")) || blinded.contains(code);
 
     let snap = match provider.snapshot().await {
         Ok(s) => s,
@@ -370,6 +377,25 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
     notify_backup_events(ctx, unraid).await;
 
     (round, Some(snap))
+}
+
+/// The codes on alert messages whose group one of `blinds` covers.
+fn blinded_codes(ctx: &BotContext, blinds: &[String]) -> std::collections::HashSet<String> {
+    if blinds.is_empty() {
+        return Default::default();
+    }
+    ctx.state.read(|state| {
+        state
+            .alert_messages
+            .iter()
+            .flat_map(|message| &message.lines)
+            .filter(|line| {
+                let group = line.detail.as_ref().and_then(|d| d.group.as_deref());
+                group.is_some_and(|g| blinds.iter().any(|b| alerts::covers(b, g)))
+            })
+            .map(|line| line.code.clone())
+            .collect()
+    })
 }
 
 const SSH_UNAVAILABLE: &str = "ssh_unavailable";

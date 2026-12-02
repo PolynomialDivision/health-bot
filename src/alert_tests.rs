@@ -1424,3 +1424,71 @@ async fn after_prometheus_restarted_nothing_ends_for_a_while() {
         ]
     );
 }
+
+// ── blinds ──────────────────────────────────────────────────────────────────────
+
+/// `SwitchSNMPDown` for sw-example as M5 annotates it: it blinds the switch's group.
+fn snmp_down() -> Value {
+    json!({
+        "labels": {"alertname": "SwitchSNMPDown", "severity": "warning", "instance": "192.0.2.10",
+                   "job": "switches_snmp", "switch": "sw-example"},
+        "annotations": {"summary": "sw-example does not answer SNMP",
+                        "description": "No SNMP answer from sw-example for 15 minutes.",
+                        "subject": "sw-example", "group": "switch/sw-example", "kind": "state",
+                        "settle": "30m", "blinds": "switch/sw-example"},
+        "state": "firing", "activeAt": "2026-12-01T13:45:00Z", "value": "0e+00"
+    })
+}
+
+/// Plan 6.4 and scenario 4: while a data-source alert fires, the alerts of the group it blinds
+/// are held as they were, not resolved (their data is missing, the fault need not be gone);
+/// once it is over, they resolve as usual. Other groups are not held.
+#[tokio::test]
+async fn a_blinded_groups_alerts_are_held_not_resolved() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["SwitchPortInErrors", "ApUplinkDowngraded", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    let raised = sent_since(&bench, 0).await.len();
+    // the switch's SNMP is gone: its port alert vanishes with its data, and the access point's
+    // alert ends for real
+    prometheus.firing_raw(vec![snmp_down(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    gone_past_grace(&polls).await;
+    bench.poll(&mut polls, LATER).await;
+    let saved = bench.saved();
+    let alerted = saved["last_alert_sent"].as_object().unwrap();
+    assert!(alerted
+        .keys()
+        .any(|c| c.starts_with("prometheus:SwitchPortInErrors:")));
+    assert!(!alerted
+        .keys()
+        .any(|c| c.starts_with("prometheus:ApUplinkDowngraded:")));
+    let edits: Vec<What> = sends(&bench, raised).await;
+    assert!(
+        edits
+            .iter()
+            .all(|(_, _, _, body)| !body.contains("✅ **sw-example port")),
+        "{edits:?}"
+    );
+    // SNMP back, the port fine: resolved after the grace
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    gone_past_grace(&polls).await;
+    bench.poll(&mut polls, LATER).await;
+    assert!(!bench.saved()["last_alert_sent"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|c| c.starts_with("prometheus:SwitchPortInErrors:")));
+    let edits = sends(&bench, raised).await;
+    assert!(
+        edits
+            .iter()
+            .any(|(_, _, _, body)| body.contains("✅ **sw-example port GigabitEthernet1/0/7**")),
+        "{edits:?}"
+    );
+}
