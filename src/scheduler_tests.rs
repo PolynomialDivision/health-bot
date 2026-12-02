@@ -362,6 +362,7 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         last_daily_report: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()),
         last_weekly_report: Some(49),
         prometheus_failures: 2,
+        watchdog_seen: None,
         parity_syncing: true,
         backups_ok: ["appdata".to_owned()].into(),
         backups_initialized: true,

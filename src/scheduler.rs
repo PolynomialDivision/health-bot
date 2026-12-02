@@ -184,28 +184,69 @@ impl Ledger for Reports<'_> {
     }
 }
 
+/// What a round read from Prometheus.
+#[derive(Default)]
+struct PromRead {
+    /// Its firing alerts as issues (the Watchdog taken out), and the bot's own about it.
+    issues: Vec<HealthIssue>,
+    details: alerts::Details,
+    /// Whether what it reports can be trusted this round: read, and evaluated (its Watchdog
+    /// there, once one was seen). Otherwise the alerts it does not report keep their state.
+    seen: bool,
+    /// Whether it answered at all.
+    answered: bool,
+}
+
 /// Prometheus' firing alerts, read on their own (also when the host's snapshot fails), and
 /// whether they could be read. Unreachable is reported after three failed reads in a row: one
-/// slow answer or a restart of Prometheus is no news.
-async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, alerts::Details, bool) {
+/// slow answer or a restart of Prometheus is no news. Once its `Watchdog` was seen, an answer
+/// without it (or with an old one) is not trusted, and five minutes of that are reported.
+async fn prometheus_issues(ctx: &BotContext) -> PromRead {
     let Some(prom) = &ctx.config.prometheus else {
-        return (Vec::new(), alerts::Details::new(), true);
+        return PromRead {
+            seen: true,
+            ..PromRead::default()
+        };
     };
     let timeout = std::time::Duration::from_secs(prom.timeout_secs);
     let grafana = ctx.config.links.grafana_url.as_deref();
     match prometheus::firing(&prom.url, timeout, grafana).await {
-        Ok(firing) => {
-            ctx.state
-                .change(|state| state.prometheus_failures = 0)
+        Ok(mut firing) => {
+            let now = Utc::now();
+            let watchdog = prometheus::take_watchdog(&mut firing, now);
+            let last_seen = ctx
+                .state
+                .change(|state| {
+                    state.prometheus_failures = 0;
+                    if watchdog == prometheus::Watchdog::Fresh {
+                        state.watchdog_seen = Some(now);
+                    }
+                    state.watchdog_seen
+                })
                 .await
-                .ok();
-            let mut issues = Vec::new();
-            let mut details = alerts::Details::new();
-            for alert in firing {
-                details.insert(alert.issue.code.clone(), alert.detail);
-                issues.push(alert.issue);
+                .unwrap_or_else(|not_saved| not_saved.value);
+            let mut read = PromRead {
+                answered: true,
+                seen: true,
+                ..PromRead::default()
+            };
+            if watchdog != prometheus::Watchdog::Fresh {
+                if let Some(last) = last_seen {
+                    warn!(
+                        ?watchdog,
+                        "Prometheus answers without a fresh Watchdog: its alerts are held"
+                    );
+                    read.seen = false;
+                    if (now - last).num_seconds() >= prometheus::WATCHDOG_STALE_SECS {
+                        read.issues.push(prometheus::not_evaluating(last, now));
+                    }
+                }
             }
-            (issues, details, true)
+            for alert in firing {
+                read.details.insert(alert.issue.code.clone(), alert.detail);
+                read.issues.push(alert.issue);
+            }
+            read
         }
         Err(e) => {
             warn!("Prometheus alerts not read: {e:#}");
@@ -222,7 +263,10 @@ async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, alerts::Detai
             } else {
                 Vec::new()
             };
-            (issues, alerts::Details::new(), false)
+            PromRead {
+                issues,
+                ..PromRead::default()
+            }
         }
     }
 }
@@ -263,9 +307,10 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
         None => return (Round::Idle, None),
     };
 
-    let (prom_issues, details, prom_seen) = prometheus_issues(ctx).await;
+    let prom = prometheus_issues(ctx).await;
+    let (prom_issues, details, prom_seen) = (prom.issues, prom.details, prom.seen);
     let mut round = Round::Done;
-    if !prom_seen {
+    if !prom.answered && ctx.config.prometheus.is_some() {
         round.problem("Prometheus alerts not read");
     }
     // A source that did not answer leaves its codes' cooldowns as they are (process_alerts).

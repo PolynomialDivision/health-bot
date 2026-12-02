@@ -40,6 +40,12 @@ pub struct State {
     #[serde(default)]
     pub prometheus_failures: u32,
 
+    /// When Prometheus' always-firing `Watchdog` was last seen fresh: from then on its absence
+    /// means "Prometheus evaluates no rules" (before it was ever seen, the rule may not be
+    /// deployed yet). The image before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_seen: Option<DateTime<Utc>>,
+
     /// Whether a parity sync was active in the previous tick.
     #[serde(default)]
     pub parity_syncing: bool,

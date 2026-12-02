@@ -26,6 +26,8 @@ pub struct Alert {
     pub detail: Detail,
     /// `blinds`: the group prefixes whose alerts cannot be seen while this one fires.
     pub blinds: Vec<String>,
+    /// Its value when it was evaluated.
+    pub value: Option<f64>,
 }
 
 /// The firing alerts of the Prometheus at `url` (http://host:port, no TLS: the house network),
@@ -39,6 +41,59 @@ pub async fn firing(url: &str, timeout: Duration, grafana_url: Option<&str>) -> 
         bail!("Prometheus answered status {}", json["status"]);
     }
     Ok(alerts_from(&json, grafana_url))
+}
+
+/// The always-firing rule that shows Prometheus evaluates its rules (house-infra
+/// `monitoring.rules.yml`): never shown, its absence is news.
+pub const WATCHDOG: &str = "Watchdog";
+/// How old the Watchdog's evaluation may be (its value, when the rule is `vector(time())`).
+pub const WATCHDOG_STALE_SECS: i64 = 300;
+
+/// What the Watchdog said in one read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Watchdog {
+    /// Present, and evaluated recently (or its value is no time: `vector(1)`).
+    Fresh,
+    /// Present, but its value (the evaluation's time) is this old.
+    Stale(i64),
+    Missing,
+}
+
+/// The Watchdog taken out of `alerts`, and what it says at `now`.
+pub fn take_watchdog(alerts: &mut Vec<Alert>, now: DateTime<Utc>) -> Watchdog {
+    let prefix = format!("prometheus:{WATCHDOG}:");
+    let Some(at) = alerts
+        .iter()
+        .position(|a| a.issue.code.starts_with(&prefix))
+    else {
+        return Watchdog::Missing;
+    };
+    let watchdog = alerts.remove(at);
+    // a value that is a time (after 2001) is when the rule was evaluated
+    match watchdog.value {
+        Some(value) if value > 1e9 => {
+            let age = now.timestamp() - value as i64;
+            match age > WATCHDOG_STALE_SECS {
+                true => Watchdog::Stale(age),
+                false => Watchdog::Fresh,
+            }
+        }
+        _ => Watchdog::Fresh,
+    }
+}
+
+/// The issue when Prometheus answers but evaluates no rules: its Watchdog is missing (or old)
+/// for longer than [`WATCHDOG_STALE_SECS`] after it was last seen.
+pub fn not_evaluating(last_seen: DateTime<Utc>, now: DateTime<Utc>) -> HealthIssue {
+    let minutes = (now - last_seen).num_minutes().max(0);
+    HealthIssue {
+        level: IssueLevel::Warning,
+        code: "prometheus_not_evaluating".to_owned(),
+        message: format!(
+            "Prometheus answers but evaluates no rules: its Watchdog alert has been missing or old for {minutes} minutes. Its alerts are held as they were (none is shown as resolved) until it is back."
+        ),
+        deduction: 0,
+    }
 }
 
 /// The issue when Prometheus cannot be asked: the monitoring itself is down or unreachable.
@@ -137,10 +192,12 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
             let blinds = text("blinds")
                 .map(|b| b.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default();
+            let value = a["value"].as_str().and_then(|v| v.parse::<f64>().ok());
             Alert {
                 issue,
                 detail,
                 blinds,
+                value,
             }
         })
         .collect();

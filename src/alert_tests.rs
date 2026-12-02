@@ -1196,3 +1196,111 @@ async fn a_repeat_of_an_alert_with_a_subject_is_its_headline_now() {
         )]
     );
 }
+
+// ── The Watchdog ────────────────────────────────────────────────────────────────
+
+/// The last fresh Watchdog was seen `minutes` ago.
+async fn watchdog_seen_ago(polls: &Polls, minutes: i64) {
+    let at = Utc::now() - Duration::minutes(minutes);
+    polls
+        .context()
+        .state
+        .change(|state| state.watchdog_seen = Some(at))
+        .await
+        .unwrap();
+}
+
+/// The fixture's Watchdog as `vector(time())` writes it, evaluated `ago`.
+fn watchdog_evaluated(ago: Duration) -> Value {
+    let mut watchdog = fixture_alert("Watchdog");
+    let at = (Utc::now() - ago).timestamp() as f64;
+    watchdog["value"] = json!(format!("{at:e}"));
+    watchdog
+}
+
+const NOT_EVALUATING: &str = "🟡 **NAS**: Prometheus answers but evaluates no rules: its Watchdog alert has been missing or old for 6 minutes. Its alerts are held as they were (none is shown as resolved) until it is back.";
+
+/// Plan 6.7: the Watchdog is never a line; once seen, an answer without it resolves nothing
+/// (an empty answer is not "all clear"), and five minutes of that are reported; back, all is
+/// as usual.
+#[tokio::test]
+async fn the_watchdog_is_never_shown_and_its_absence_holds_the_alerts_and_is_reported() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 0).await, [post(WIKI), button("$sent-1")]);
+    // Prometheus answers, evaluating nothing: no alert at all
+    prometheus.firing(&[]);
+    bench.poll(&mut polls, LATER).await;
+    gone_past_grace(&polls).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [],
+        "nothing resolved, nothing said yet"
+    );
+    watchdog_seen_ago(&polls, 6).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [post(NOT_EVALUATING), button("$sent-3")]
+    );
+    // an old evaluation is as good as none
+    prometheus.firing_raw(vec![watchdog_evaluated(Duration::minutes(10))]);
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 4).await, []);
+    // evaluating again, the wiki fine meanwhile: both resolved after the grace
+    prometheus.firing_raw(vec![watchdog_evaluated(Duration::seconds(20))]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    let after = sends(&bench, 4).await;
+    assert!(
+        after.contains(&edit(
+            "$sent-1",
+            "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
+        )),
+        "{after:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|(_, rel, target, body)| rel.as_deref() == Some("m.replace")
+                && target.as_deref() == Some("$sent-3")
+                && body.starts_with("✅ **NAS**: Prometheus answers but evaluates no rules")),
+        "{after:?}"
+    );
+}
+
+/// Before a Watchdog was ever seen (its rule not deployed yet), an answer without one is
+/// trusted as before.
+#[tokio::test]
+async fn before_a_watchdog_was_seen_an_empty_answer_resolves_as_before() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ServiceDown"]);
+    bench.poll(&mut polls, LATER).await;
+    prometheus.firing(&[]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            edit(
+                "$sent-1",
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
+            ),
+            taken_back("$sent-2")
+        ]
+    );
+    assert_eq!(bench.saved().get("watchdog_seen"), None);
+}
