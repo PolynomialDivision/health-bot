@@ -102,6 +102,13 @@ one_message = true
 # each alert message as a button. Only with one_message.
 mute_reaction = true
 
+# ── Links under an alert ──────────────────────────────────────────────────────
+# A Prometheus alert whose rule has a `dashboard` annotation (a path such as
+# /d/<uid>/<slug>?var-x=y) gets a link to it under this Grafana, with a time range
+# from an hour before the alert began. Without it: no links.
+# [links]
+# grafana_url = "https://grafana.example.org"
+
 # ── Backup jobs to monitor ────────────────────────────────────────────────────
 # Add one [[backups]] block per backup job.
 [[backups]]

@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
                 client.clone(),
                 state.clone(),
                 config.alerts.mutes(),
+                zone,
                 &store_path.join(alerts::OUTBOX_FILE),
             )
             .await?,

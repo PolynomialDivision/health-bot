@@ -22,6 +22,17 @@ pub struct Config {
     /// Prometheus whose firing alerts are reported like the bot's own issues (none: off).
     #[serde(default)]
     pub prometheus: Option<PrometheusConfig>,
+    #[serde(default)]
+    pub links: LinksConfig,
+}
+
+/// Where the links under an alert go.
+#[derive(Deserialize, Default)]
+pub struct LinksConfig {
+    /// Grafana's address (`https://grafana.example.org`): an alert's `dashboard` (a path
+    /// `/d/…`) is linked under it. None: no links.
+    #[serde(default)]
+    pub grafana_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +53,12 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if self.schedule.poll_interval_secs == 0 {
             anyhow::bail!("[schedule] poll_interval_secs must be at least 1");
+        }
+        if let Some(url) = &self.links.grafana_url {
+            let scheme = url.starts_with("https://") || url.starts_with("http://");
+            if !scheme || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!("[links] grafana_url must be an http(s):// address, not {url:?}");
+            }
         }
         for job in &self.backups {
             if !is_safe_backup_path(&job.path) {
@@ -379,6 +396,24 @@ mod tests {
         let no_mute = with("mute_reaction = false");
         assert!(no_mute.one_message && !no_mute.mutes());
         assert_eq!(with("").cooldown_secs, 86400);
+    }
+
+    #[test]
+    fn the_grafana_address_is_optional_and_an_http_address() {
+        let config: Config = toml::from_str(HOUSE_INFRA).unwrap();
+        assert_eq!(
+            config.links.grafana_url.as_deref(),
+            Some("https://grafana.example.org")
+        );
+        let example: Config = toml::from_str(EXAMPLE).unwrap();
+        assert_eq!(example.links.grafana_url, None);
+        let with = |url: &str| -> Config {
+            toml::from_str(&format!("{EXAMPLE}\n[links]\ngrafana_url = {url:?}\n")).unwrap()
+        };
+        assert!(with("https://grafana.example.org/").validate().is_ok());
+        assert!(with("grafana.example.org").validate().is_err());
+        assert!(with("javascript:alert(1)").validate().is_err());
+        assert!(with("https://grafana.example.org/ x").validate().is_err());
     }
 
     // These values end up in a remote shell command, so the allow-lists

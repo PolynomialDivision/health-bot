@@ -78,6 +78,10 @@ pub struct AlertMessage {
     /// Its newest repeat in its thread: each alert's code and what it said then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeated: Vec<(String, String)>,
+    /// The annotations of the Prometheus alerts of that repeat, by code (the image before
+    /// ignores it and shows `repeated`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub repeated_detail: HashMap<String, Detail>,
 }
 
 /// One alert on an [`AlertMessage`].
@@ -91,6 +95,52 @@ pub struct AlertLine {
     /// Since when it is gone, once it is resolved (gone for the grace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<DateTime<Utc>>,
+    /// A Prometheus alert's parts as it was raised (none: a host issue, or a line of the image
+    /// before, shown as `message`). The image before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+}
+
+/// A Prometheus alert's annotations as the room reads them (plan 5.2: labels are identity,
+/// annotations are presentation). Nothing here changes which alert it is.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Detail {
+    /// The device the line is about (`subject`); without it the server's name, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Since when it is active (`activeAt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+    /// `suspected_cause`: only ever shown as "Possible causes: …".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// `action`: "Next: …".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// The Grafana link (`[links] grafana_url` + `dashboard`, a time range around `since`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+    /// `group` and `parent`: which open message a new alert joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// `kind: event`: shown once, never resolved, never repeated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event: bool,
+    /// `settle`: how long it must be gone to count as resolved (none: the default grace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_secs: Option<i64>,
+}
+
+/// A link under an alert.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Link {
+    pub title: String,
+    pub url: String,
 }
 
 impl AlertMessage {

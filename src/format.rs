@@ -7,6 +7,11 @@ pub fn markdown(text: &str) -> Message {
     Message::markdown_with_breaks(Text::new().trusted_markup(text))
 }
 
+/// [`markdown`] made of pieces: what came from elsewhere (Prometheus) is shown as it is.
+pub fn message(text: Text) -> Message {
+    Message::markdown_with_breaks(text)
+}
+
 /// Format bytes as a human-readable string (KB/MB/GB/TB).
 pub fn bytes_human(b: u64) -> String {
     const KB: u64 = 1024;

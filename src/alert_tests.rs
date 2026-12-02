@@ -1041,3 +1041,158 @@ async fn switched_off_the_alerts_command_asks_nothing_about_mutes() {
     );
     assert!(bench.server.requests_to("/relations/").await.is_empty());
 }
+
+// ── Prometheus' alerts with their annotations ───────────────────────────────────
+
+/// A Prometheus on 127.0.0.1 that answers `/api/v1/alerts` with what the test sets (`None`:
+/// it answers HTTP 503).
+#[derive(Clone)]
+pub(crate) struct FakePrometheus {
+    answer: Arc<Mutex<Option<String>>>,
+    pub(crate) port: u16,
+}
+
+impl FakePrometheus {
+    pub(crate) async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some(alerts_json(&[]))));
+        let serving = answer.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let reply = match serving.lock().unwrap().clone() {
+                    Some(body) => {
+                        format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}")
+                    }
+                    None => "HTTP/1.0 503 Service Unavailable\r\n\r\n".to_owned(),
+                };
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        Self { answer, port }
+    }
+
+    /// From now on it answers with the fixture's alerts named `names`.
+    pub(crate) fn firing(&self, names: &[&str]) {
+        *self.answer.lock().unwrap() = Some(alerts_json(names));
+    }
+
+    /// From now on it answers with these alerts (JSON objects as the API has them).
+    pub(crate) fn firing_raw(&self, alerts: Vec<Value>) {
+        let body = json!({"status": "success", "data": {"alerts": alerts}});
+        *self.answer.lock().unwrap() = Some(body.to_string());
+    }
+
+    /// From now on it fails.
+    pub(crate) fn down(&self) {
+        *self.answer.lock().unwrap() = None;
+    }
+
+    /// The example config pointed at it, with Grafana links.
+    pub(crate) fn config(&self) -> impl FnOnce(String) -> String {
+        let port = self.port;
+        move |config: String| {
+            format!(
+                "{config}\n[prometheus]\nurl = \"http://127.0.0.1:{port}\"\n\n\
+                 [links]\ngrafana_url = \"https://grafana.example.org\"\n"
+            )
+        }
+    }
+}
+
+/// The fixture's alert named `name` (tests/fixtures/prometheus-alerts.json).
+pub(crate) fn fixture_alert(name: &str) -> Value {
+    let json: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/prometheus-alerts.json")).unwrap();
+    json["data"]["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["labels"]["alertname"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {name} in the fixture"))
+}
+
+fn alerts_json(names: &[&str]) -> String {
+    let alerts: Vec<Value> = names.iter().map(|name| fixture_alert(name)).collect();
+    json!({"status": "success", "data": {"alerts": alerts}}).to_string()
+}
+
+const WIKI: &str = "🔴 **NAS**: wiki does not answer: for 5 minutes";
+const AP_HEAD: &str = "🟡 **ap-example**: uplink at 100 Mbit/s instead of 1 Gbit/s";
+const AP_LINES: &str = "Every client of this access point shares that link. Connected to sw-example port 7.\n\
+    Possible causes: a cable or plug with a broken wire pair; the switch port negotiated down after a re-plug.\n\
+    Next: re-seat or swap the patch cable, then check that the link is back at 1 Gbit/s.\n\
+    📈 [Wi-Fi: this access point](https://grafana.example.org/d/house-wifi/wi-fi?var-ap=ap-example&from=1796128330123&to=now)";
+
+/// An alert with a subject reads as plan section 6 shows it; one without reads as before; an
+/// `info` alert is no message; resolved, the subject's line is one line again; a repeat is
+/// its headline.
+#[tokio::test]
+async fn prometheus_alerts_read_with_their_subject_and_info_is_no_message() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ApUplinkDowngraded", "ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    // activeAt is 1 December, the message today: the day is named
+    assert_eq!(
+        sends(&bench, 0).await,
+        [
+            post(&format!(
+                "{WIKI}\n\n{AP_HEAD}, since Tue 01 Dec 14:32\n{AP_LINES}"
+            )),
+            button("$sent-1")
+        ]
+    );
+    // the access point's alert gone for the grace: its line resolved, one line
+    prometheus.firing(&["ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit(
+            "$sent-1",
+            &format!("{WIKI}\n✅ **ap-example**: uplink at 100 Mbit/s instead of 1 Gbit/s (resolved after 1h 29m)")
+        )]
+    );
+    // the info alert was never recorded, so it is in no list either
+    assert!(!bench.saved()["last_alert_sent"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|code| code.starts_with("prometheus:Watchdog")));
+}
+
+/// A repeat of an alert with a subject: its headline as it reads now.
+#[tokio::test]
+async fn a_repeat_of_an_alert_with_a_subject_is_its_headline_now() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ApUplinkDowngraded"]);
+    bench.poll(&mut polls, LATER).await;
+    let mut now = fixture_alert("ApUplinkDowngraded");
+    now["annotations"]["summary"] = json!("uplink at 10 Mbit/s instead of 1 Gbit/s");
+    prometheus.firing_raw(vec![now]);
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            "🔁 **Still active**\n🟡 **ap-example**: uplink at 10 Mbit/s instead of 1 Gbit/s"
+        )]
+    );
+}

@@ -142,6 +142,7 @@ impl Bench {
                     self.bot.client.clone(),
                     state.clone(),
                     config.alerts.mutes(),
+                    mxbot_common::clock::Zone::DEFAULT,
                     &self.store.join(crate::alerts::OUTBOX_FILE),
                     // what waits for the homeserver goes at the next round
                     mxbot_common::outbox::Policy {

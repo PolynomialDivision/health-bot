@@ -10,6 +10,8 @@ use std::{collections::HashMap, path::Path};
 use chrono::{DateTime, Utc};
 use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 use mxbot_common::{
+    clock::Zone,
+    format::Text,
     live::{self, Live, Purpose, Show, Shown, View},
     matrix_sdk,
     outbox::{json::JsonStore, Outbox, Policy},
@@ -23,8 +25,11 @@ use crate::{
     context::BotContext,
     format,
     providers::unraid::types::{HealthIssue, IssueLevel},
-    state::{AlertLine, AlertMessage, State},
+    state::{AlertLine, AlertMessage, Detail, State},
 };
+
+/// The Prometheus alerts' annotations by code (host issues have none).
+pub type Details = HashMap<String, Detail>;
 
 /// The reaction that mutes an alert message's repeats, and the bot's button for it.
 pub const MUTE: &str = "🔕";
@@ -43,6 +48,7 @@ const OUTBOX_QUEUE: &str = "alert messages";
 pub async fn process_alerts(
     ctx: &BotContext,
     issues: &[HealthIssue],
+    details: &Details,
     server_name: &str,
     unknown: &(dyn Fn(&str) -> bool + Sync),
 ) {
@@ -83,17 +89,26 @@ pub async fn process_alerts(
         .collect();
 
     if let Some(live) = &ctx.alerts {
-        on_one_message(ctx, live, &due, server_name, &forgotten, now).await;
+        on_one_message(ctx, live, &due, details, server_name, &forgotten, now).await;
         return;
     }
 
     for issue in due {
         info!(code = %issue.code, "Sending alert");
 
-        let msg = alert_line(&issue.level, server_name, &issue.message);
+        let line = AlertLine {
+            code: issue.code.clone(),
+            level: issue.level.clone(),
+            server: server_name.to_owned(),
+            message: issue.message.clone(),
+            resolved: None,
+            detail: details.get(&issue.code).cloned(),
+        };
+        let now = Utc::now();
+        let msg = format::message(into_text(entry(&line, now, ctx.zone)));
 
         let key = SendKey::fresh();
-        if let Err(e) = send_to_room(ctx, &ctx.alert_room_id, &msg, &key).await {
+        if let Err(e) = post_to_room(ctx, &ctx.alert_room_id, &msg, &key).await {
             warn!(code = %issue.code, "Failed to send alert: {e}");
         } else {
             ctx.state
@@ -125,6 +140,21 @@ pub async fn send_to_room(
     Ok(())
 }
 
+/// [`send_to_room`] for a message that is made already.
+async fn post_to_room(
+    ctx: &BotContext,
+    room_id: &OwnedRoomId,
+    message: &mxbot_common::format::Message,
+    key: &SendKey,
+) -> anyhow::Result<()> {
+    let room = ctx
+        .client
+        .get_room(room_id)
+        .ok_or_else(|| anyhow::anyhow!("Room {room_id} not joined"))?;
+    mxbot_common::send::post(&room, message, key).await?;
+    Ok(())
+}
+
 // ── An alert on one message ──────────────────────────────────────────────────
 
 /// The alert messages as live messages: posted, edited and repeated through their own outbox
@@ -133,6 +163,8 @@ pub struct AlertMessages {
     state: JsonFile<State>,
     /// The 🔕 button under a message while one of its alerts is active.
     mute: bool,
+    /// Where "since 14:32" is.
+    zone: Zone,
 }
 
 /// The alert messages of `state` with their outbox at `outbox` (rows a stop cut off go again);
@@ -141,9 +173,10 @@ pub async fn open(
     client: matrix_sdk::Client,
     state: JsonFile<State>,
     mute: bool,
+    zone: Zone,
     outbox: &Path,
 ) -> anyhow::Result<Live<AlertMessages>> {
-    open_with(client, state, mute, outbox, Policy::default()).await
+    open_with(client, state, mute, zone, outbox, Policy::default()).await
 }
 
 /// [`open`] with the outbox's `policy` (tests: no pause between tries).
@@ -151,12 +184,14 @@ pub async fn open_with(
     client: matrix_sdk::Client,
     state: JsonFile<State>,
     mute: bool,
+    zone: Zone,
     outbox: &Path,
     policy: Policy,
 ) -> anyhow::Result<Live<AlertMessages>> {
     let source = AlertMessages {
         state: state.clone(),
         mute,
+        zone,
     };
     let outbox = Outbox::new(OUTBOX_QUEUE, JsonStore::open(outbox)?).with_policy(policy);
     outbox.reconcile().await?;
@@ -210,7 +245,7 @@ impl live::Source for AlertMessages {
             true => &[MUTE],
             false => &[],
         };
-        Some(View::new(format::markdown(&alert_text(&message))).buttons(buttons))
+        Some(View::new(format::message(alert_text(&message, self.zone))).buttons(buttons))
     }
 
     async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
@@ -251,51 +286,181 @@ impl AlertMessages {
     }
 }
 
-/// What an alert message shows: a line per alert, the active ones as raised, the resolved
-/// ones with how long they lasted.
-fn alert_text(message: &AlertMessage) -> String {
-    message
+/// What an alert message shows: an entry per alert, the active ones as raised, the resolved
+/// ones with how long they lasted. Entries of more than one line are paragraphs.
+fn alert_text(message: &AlertMessage, zone: Zone) -> Text {
+    let entries: Vec<Vec<Piece>> = message
         .lines
         .iter()
-        .map(|line| match line.resolved {
-            None => alert_line(&line.level, &line.server, &line.message),
-            Some(gone) => {
-                let lasted = gone
-                    .signed_duration_since(message.raised)
-                    .num_seconds()
-                    .max(0) as u64;
-                format!(
-                    "✅ **{}**: {} (resolved after {})",
-                    line.server,
-                    line.message,
-                    format::duration_human(lasted)
-                )
-            }
+        .map(|line| entry(line, message.raised, zone))
+        .collect();
+    let gap = match entries.iter().any(|e| several_lines(e)) {
+        true => "\n\n",
+        false => "\n",
+    };
+    let mut pieces = Vec::new();
+    for (n, entry) in entries.into_iter().enumerate() {
+        if n > 0 {
+            pieces.push(Piece::Markup(gap.to_owned()));
+        }
+        pieces.extend(entry);
+    }
+    into_text(pieces)
+}
+
+/// A part of an alert's entry: the bot's markup (a host issue, a line of the image before),
+/// or text from Prometheus, always shown as it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    Markup(String),
+    Plain(String),
+    Bold(String),
+    Link(String, String),
+}
+
+fn into_text(pieces: Vec<Piece>) -> Text {
+    pieces
+        .into_iter()
+        .fold(Text::new(), |text, piece| match piece {
+            Piece::Markup(markup) => text.trusted_markup(markup),
+            Piece::Plain(plain) => text.push(plain),
+            Piece::Bold(bold) => text.bold(bold),
+            // not Text::link: mxbot-common writes a `%` in the URL as `%25` there, so a path
+            // the rule escaped (`%2F` in a port name) would reach Grafana escaped twice. The
+            // URL is checked in prometheus::dashboard_link (no space, bracket or quote).
+            Piece::Link(label, url) => text.trusted_markup(format!(
+                "[{}]({url})",
+                mxbot_common::format::literal(&label)
+            )),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+}
+
+fn several_lines(pieces: &[Piece]) -> bool {
+    pieces.iter().any(|piece| match piece {
+        Piece::Plain(text) | Piece::Markup(text) => text.contains('\n'),
+        _ => false,
+    })
+}
+
+/// One alert as the room reads it. `raised`: when its message was raised (the start of
+/// "resolved after", and the day "since" is counted from).
+///
+/// A host issue, and a line the image before raised, read as before:
+/// `🔴 **<server>**: <issue>`. A Prometheus alert with a `subject`:
+///
+/// ```text
+/// 🟡 **<subject>**: <summary>, since 14:32
+/// <description>
+/// Possible causes: <suspected_cause>.
+/// Next: <action>.
+/// 📈 [<title>](<grafana_url><dashboard>&from=…&to=now)
+/// ```
+fn entry(line: &AlertLine, raised: DateTime<Utc>, zone: Zone) -> Vec<Piece> {
+    let resolved_after = line.resolved.map(|gone| {
+        let lasted = gone.signed_duration_since(raised).num_seconds().max(0) as u64;
+        format::duration_human(lasted)
+    });
+    let Some(detail) = &line.detail else {
+        return vec![Piece::Markup(match resolved_after {
+            None => alert_line(&line.level, &line.server, &line.message),
+            Some(after) => format!(
+                "✅ **{}**: {} (resolved after {after})",
+                line.server, line.message
+            ),
+        })];
+    };
+    let (head, headline) = match &detail.subject {
+        Some(subject) => (subject.clone(), detail.summary.clone()),
+        None => (line.server.clone(), line.message.clone()),
+    };
+    if let Some(after) = resolved_after {
+        return vec![
+            Piece::Markup("✅ ".to_owned()),
+            Piece::Bold(head),
+            Piece::Plain(format!(": {headline} (resolved after {after})")),
+        ];
+    }
+    let mut first = format!(": {headline}");
+    if let (Some(_), Some(since)) = (&detail.subject, detail.since) {
+        first.push_str(&format!(", since {}", since_label(since, raised, zone)));
+    }
+    let mut pieces = vec![
+        Piece::Markup(format!("{} ", line.level.emoji())),
+        Piece::Bold(head),
+        Piece::Plain(first),
+    ];
+    let mut more = String::new();
+    if detail.subject.is_some() && !detail.description.is_empty() {
+        more.push_str(&format!("\n{}", detail.description));
+    }
+    if let Some(cause) = &detail.cause {
+        more.push_str(&format!("\nPossible causes: {}", sentence(cause)));
+    }
+    if let Some(action) = &detail.action {
+        more.push_str(&format!("\nNext: {}", sentence(action)));
+    }
+    if !more.is_empty() {
+        pieces.push(Piece::Plain(more));
+    }
+    if let Some(link) = &detail.link {
+        pieces.push(Piece::Markup("\n📈 ".to_owned()));
+        pieces.push(Piece::Link(link.title.clone(), link.url.clone()));
+    }
+    pieces
+}
+
+/// `since` in the bot's zone: the time on the day the message was raised, the day too before.
+fn since_label(since: DateTime<Utc>, raised: DateTime<Utc>, zone: Zone) -> String {
+    let (since, raised) = (zone.local(since), zone.local(raised));
+    match since.date() == raised.date() {
+        true => since.format("%H:%M").to_string(),
+        false => since.format("%a %d %b %H:%M").to_string(),
+    }
+}
+
+/// `text` ending in a full stop.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    match text.ends_with(['.', '!', '?']) {
+        true => text.to_owned(),
+        false => format!("{text}."),
+    }
 }
 
 /// The newest repeat of `message` in its thread: its alerts that are still active, as they
-/// read when it was due. Posted only (a repeat is never edited), and only once the message is
-/// out.
+/// read when it was due (a Prometheus alert with a subject: its headline). Posted only (a
+/// repeat is never edited), and only once the message is out.
 fn repeat_view(message: &AlertMessage, purpose: Purpose) -> Option<View> {
     if purpose != Purpose::Post {
         return None;
     }
     let root = message.event.as_ref()?;
-    let lines: Vec<&str> = message
-        .repeated
-        .iter()
-        .filter(|(code, _)| message.active(code).is_some())
-        .map(|(_, text)| text.as_str())
-        .collect();
-    if lines.is_empty() {
+    let mut pieces = vec![Piece::Markup("🔁 **Still active**".to_owned())];
+    let mut any = false;
+    for (code, text) in &message.repeated {
+        let Some(line) = message.active(code) else {
+            continue;
+        };
+        any = true;
+        pieces.push(Piece::Markup("\n".to_owned()));
+        match message.repeated_detail.get(code) {
+            Some(Detail {
+                subject: Some(subject),
+                summary,
+                ..
+            }) => pieces.extend([
+                Piece::Markup(format!("{} ", line.level.emoji())),
+                Piece::Bold(subject.clone()),
+                Piece::Plain(format!(": {summary}")),
+            ]),
+            _ => pieces.push(Piece::Markup(text.clone())),
+        }
+    }
+    if !any {
         return None;
     }
-    let text = format!("🔁 **Still active**\n{}", lines.join("\n"));
     Some(View::new(
-        format::markdown(&text).thread_fallback(root, root),
+        format::message(into_text(pieces)).thread_fallback(root, root),
     ))
 }
 
@@ -380,6 +545,7 @@ async fn on_one_message(
     ctx: &BotContext,
     live: &Live<AlertMessages>,
     due: &[&HealthIssue],
+    details: &Details,
     server_name: &str,
     forgotten: &HashMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
@@ -450,10 +616,10 @@ async fn on_one_message(
     }
 
     if !new.is_empty() {
-        raise(ctx, live, &new, server_name, &messages).await;
+        raise(ctx, live, &new, details, server_name, &messages).await;
     }
     for (message, issues) in repeats {
-        repeat(ctx, live, message, &issues, server_name, now).await;
+        repeat(ctx, live, message, &issues, details, server_name, now).await;
     }
 }
 
@@ -462,6 +628,7 @@ async fn raise(
     ctx: &BotContext,
     live: &Live<AlertMessages>,
     issues: &[&HealthIssue],
+    details: &Details,
     server_name: &str,
     messages: &[AlertMessage],
 ) {
@@ -483,10 +650,12 @@ async fn raise(
                 server: server_name.to_owned(),
                 message: issue.message.clone(),
                 resolved: None,
+                detail: details.get(&issue.code).cloned(),
             })
             .collect(),
         buttons: None,
         repeated: Vec::new(),
+        repeated_detail: HashMap::new(),
     };
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
     info!(?codes, "Sending alert");
@@ -515,6 +684,7 @@ async fn repeat(
     live: &Live<AlertMessages>,
     message: &AlertMessage,
     issues: &[&HealthIssue],
+    details: &Details,
     server_name: &str,
     now: DateTime<Utc>,
 ) {
@@ -546,6 +716,7 @@ async fn repeat(
         "health:repeat",
         Occurrence::id(format!("{}:{last}", message.id)),
     );
+    // the text as the image before reads it (a rollback), and the annotations as they are now
     let repeated: Vec<(String, String)> = issues
         .iter()
         .map(|issue| {
@@ -554,6 +725,10 @@ async fn repeat(
                 alert_line(&issue.level, server_name, &issue.message),
             )
         })
+        .collect();
+    let repeated_detail: HashMap<String, Detail> = issues
+        .iter()
+        .filter_map(|issue| Some((issue.code.clone(), details.get(&issue.code)?.clone())))
         .collect();
     info!(?codes, event_id = %event, "Repeating alert in its thread");
     let kept = ctx
@@ -564,6 +739,7 @@ async fn repeat(
             }
             if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
                 m.repeated = repeated;
+                m.repeated_detail = repeated_detail;
             }
         })
         .await;
@@ -574,5 +750,101 @@ async fn repeat(
     let how = Show::anew(false).keyed(key);
     if let Err(error) = live.show_as(&id, &message.room, how).await {
         warn!(?codes, "Alert repeat not sent: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prometheus::alerts_from;
+
+    /// The fixture's alerts as the bot reads them, its links under Grafana.
+    fn fixture() -> Vec<crate::prometheus::Alert> {
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/prometheus-alerts.json")).unwrap();
+        alerts_from(&json, Some("https://grafana.example.org/"))
+    }
+
+    fn line_of(alert: &crate::prometheus::Alert) -> AlertLine {
+        AlertLine {
+            code: alert.issue.code.clone(),
+            level: alert.issue.level.clone(),
+            server: "NAS".to_owned(),
+            message: alert.issue.message.clone(),
+            resolved: None,
+            detail: Some(alert.detail.clone()),
+        }
+    }
+
+    fn message_of(lines: Vec<AlertLine>, raised: &str) -> AlertMessage {
+        AlertMessage {
+            id: "alert:1".to_owned(),
+            room: "!health:example.org".try_into().unwrap(),
+            event: None,
+            raised: raised.parse().unwrap(),
+            lines,
+            buttons: None,
+            repeated: Vec::new(),
+            repeated_detail: HashMap::new(),
+        }
+    }
+
+    fn named<'a>(
+        alerts: &'a [crate::prometheus::Alert],
+        name: &str,
+    ) -> &'a crate::prometheus::Alert {
+        alerts
+            .iter()
+            .find(|a| a.issue.code.starts_with(&format!("prometheus:{name}:")))
+            .unwrap()
+    }
+
+    /// Plan section 6: the owner's case, from the annotations of a fixture alert.
+    #[test]
+    fn the_example_message_of_the_plan_is_made_from_a_fixture_alert() {
+        let alerts = fixture();
+        let message = message_of(
+            vec![line_of(named(&alerts, "ApUplinkDowngraded"))],
+            "2026-12-01T13:50:00Z",
+        );
+        let sent = format::message(alert_text(&message, Zone::DEFAULT)).to_json(None);
+        let url = "https://grafana.example.org/d/house-wifi/wi-fi?var-ap=ap-example&from=1796128330123&to=now";
+        assert_eq!(
+            sent["body"],
+            format!(
+                "🟡 **ap-example**: uplink at 100 Mbit/s instead of 1 Gbit/s, since 14:32\n\
+                 Every client of this access point shares that link. Connected to sw-example port 7.\n\
+                 Possible causes: a cable or plug with a broken wire pair; the switch port negotiated down after a re-plug.\n\
+                 Next: re-seat or swap the patch cable, then check that the link is back at 1 Gbit/s.\n\
+                 📈 [Wi-Fi: this access point]({url})"
+            )
+        );
+        let html = sent["formatted_body"].as_str().unwrap();
+        assert!(html.contains("<strong>ap-example</strong>"), "{html}");
+        let href = url.replace('&', "&amp;");
+        assert!(
+            html.contains(&format!("<a href=\"{href}\">Wi-Fi: this access point</a>")),
+            "{html}"
+        );
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
+    }
+
+    /// Text from devices (a port description with `*`, `[`) is shown as it is, and a path
+    /// escaped by the rule (`%2F`) reaches Grafana as it was written.
+    #[test]
+    fn values_from_prometheus_are_never_markup_and_links_keep_their_escapes() {
+        let alerts = fixture();
+        let mut alert = named(&alerts, "SwitchPortInErrors").clone();
+        alert.detail.summary = "port *uplink* [7] counts _errors_".to_owned();
+        let message = message_of(vec![line_of(&alert)], "2026-12-01T13:50:00Z");
+        let sent = format::message(alert_text(&message, Zone::DEFAULT)).to_json(None);
+        let html = sent["formatted_body"].as_str().unwrap();
+        assert!(html.contains("port *uplink* [7] counts _errors_"), "{html}");
+        assert!(
+            html.contains("href=\"https://grafana.example.org/d/house-switches/switches?var-switch=sw-example&amp;var-port=GigabitEthernet1%2F0%2F7&amp;from=1796122800000&amp;to=now\""),
+            "{html}"
+        );
+        // no title annotation: "Grafana"
+        assert!(html.contains(">Grafana</a>"), "{html}");
     }
 }

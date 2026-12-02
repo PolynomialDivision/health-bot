@@ -11,10 +11,26 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::providers::unraid::types::{HealthIssue, IssueLevel};
+use chrono::{DateTime, Utc};
 
-/// The firing alerts of the Prometheus at `url` (http://host:port, no TLS: the house network).
-pub async fn firing(url: &str, timeout: Duration) -> Result<Vec<HealthIssue>> {
+use crate::{
+    providers::unraid::types::{HealthIssue, IssueLevel},
+    state::{Detail, Link},
+};
+
+/// A firing alert: the issue the state is keyed by (its code is the alert's identity) and the
+/// annotations it is shown with.
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub issue: HealthIssue,
+    pub detail: Detail,
+    /// `blinds`: the group prefixes whose alerts cannot be seen while this one fires.
+    pub blinds: Vec<String>,
+}
+
+/// The firing alerts of the Prometheus at `url` (http://host:port, no TLS: the house network),
+/// their links made with `grafana_url`.
+pub async fn firing(url: &str, timeout: Duration, grafana_url: Option<&str>) -> Result<Vec<Alert>> {
     let body = tokio::time::timeout(timeout, get(url, "/api/v1/alerts"))
         .await
         .context("Prometheus did not answer in time")??;
@@ -22,7 +38,7 @@ pub async fn firing(url: &str, timeout: Duration) -> Result<Vec<HealthIssue>> {
     if json["status"] != "success" {
         bail!("Prometheus answered status {}", json["status"]);
     }
-    Ok(issues_from_alerts(&json))
+    Ok(alerts_from(&json, grafana_url))
 }
 
 /// The issue when Prometheus cannot be asked: the monitoring itself is down or unreachable.
@@ -36,12 +52,22 @@ pub fn unreachable(error: &anyhow::Error) -> HealthIssue {
 }
 
 /// One issue per firing alert (pending ones wait for their `for:`). The code is stable per
-/// alert and target, so the cooldown applies per alert; severity critical is critical,
-/// anything else a warning. The message is the rule's summary, with its description.
+/// alert and target, so the cooldown applies per alert; severity critical is critical, info
+/// is info (never a message of its own), anything else a warning. The message is the rule's
+/// summary, with its description.
+#[cfg(test)]
 pub fn issues_from_alerts(json: &Value) -> Vec<HealthIssue> {
+    alerts_from(json, None)
+        .into_iter()
+        .map(|alert| alert.issue)
+        .collect()
+}
+
+/// [`issues_from_alerts`] with each alert's annotations (plan 5.2), sorted by code.
+pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
     let empty = Vec::new();
     let alerts = json["data"]["alerts"].as_array().unwrap_or(&empty);
-    let mut out: Vec<HealthIssue> = alerts
+    let mut out: Vec<Alert> = alerts
         .iter()
         .filter(|a| a["state"] == "firing")
         .map(|a| {
@@ -60,14 +86,15 @@ pub fn issues_from_alerts(json: &Value) -> Vec<HealthIssue> {
                 .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
                 .collect::<Vec<_>>()
                 .join(",");
-            let summary = a["annotations"]["summary"].as_str().unwrap_or(name);
-            let description = a["annotations"]["description"].as_str().unwrap_or("");
-            let level = if labels["severity"] == "critical" {
-                IssueLevel::Critical
-            } else {
-                IssueLevel::Warning
+            let annotations = &a["annotations"];
+            let summary = annotations["summary"].as_str().unwrap_or(name);
+            let description = annotations["description"].as_str().unwrap_or("");
+            let level = match labels["severity"].as_str() {
+                Some("critical") => IssueLevel::Critical,
+                Some("info") => IssueLevel::Info,
+                _ => IssueLevel::Warning,
             };
-            HealthIssue {
+            let issue = HealthIssue {
                 level,
                 code: format!("prometheus:{name}:{target}"),
                 message: if description.is_empty() {
@@ -76,12 +103,108 @@ pub fn issues_from_alerts(json: &Value) -> Vec<HealthIssue> {
                     format!("{summary}: {description}")
                 },
                 deduction: 0,
+            };
+            let text = |key: &str| {
+                annotations[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
+            let since = a["activeAt"]
+                .as_str()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            let link = match (grafana_url, text("dashboard")) {
+                (Some(base), Some(path)) => {
+                    dashboard_link(base, &path, text("dashboard_title").as_deref(), since)
+                }
+                _ => None,
+            };
+            let detail = Detail {
+                subject: text("subject"),
+                summary: summary.to_owned(),
+                description: description.to_owned(),
+                since,
+                cause: text("suspected_cause"),
+                action: text("action"),
+                link,
+                group: text("group"),
+                parent: text("parent"),
+                event: text("kind").as_deref() == Some("event"),
+                settle_secs: text("settle").and_then(|s| duration_secs(&s)),
+            };
+            let blinds = text("blinds")
+                .map(|b| b.split_whitespace().map(str::to_owned).collect())
+                .unwrap_or_default();
+            Alert {
+                issue,
+                detail,
+                blinds,
             }
         })
         .collect();
-    out.sort_by(|a, b| a.code.cmp(&b.code));
-    out.dedup_by(|a, b| a.code == b.code);
+    out.sort_by(|a, b| a.issue.code.cmp(&b.issue.code));
+    out.dedup_by(|a, b| a.issue.code == b.issue.code);
     out
+}
+
+/// The link to a Grafana dashboard: `base` (`[links] grafana_url`) and `path`, only a path into
+/// a dashboard (`/d/…`, nothing that would leave `base`), with a time range from an hour before
+/// `since` to now. Labelled `title`, else "Grafana".
+pub fn dashboard_link(
+    base: &str,
+    path: &str,
+    title: Option<&str>,
+    since: Option<DateTime<Utc>>,
+) -> Option<Link> {
+    let safe = path.starts_with("/d/")
+        && !path.contains("//")
+        && !path.contains("..")
+        && !path.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '\\' | '(' | ')' | '[' | ']')
+        });
+    if !safe {
+        return None;
+    }
+    let mut url = format!("{}{path}", base.trim_end_matches('/'));
+    if let Some(since) = since {
+        let from = (since - chrono::Duration::hours(1)).timestamp_millis();
+        url.push(if path.contains('?') { '&' } else { '?' });
+        url.push_str(&format!("from={from}&to=now"));
+    }
+    let title = title
+        .map(|t| t.replace(['[', ']'], ""))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Grafana".to_owned());
+    Some(Link { title, url })
+}
+
+/// Seconds of a Prometheus duration (`30m`, `1h30m`, `90s`, `2d`); `None` if it is none.
+pub fn duration_secs(text: &str) -> Option<i64> {
+    let mut total = 0i64;
+    let mut number = String::new();
+    let mut any = false;
+    for c in text.trim().chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 7 * 86400,
+            _ => return None,
+        };
+        total += number.parse::<i64>().ok()? * unit;
+        number.clear();
+        any = true;
+    }
+    (any && number.is_empty()).then_some(total)
 }
 
 /// A plain HTTP/1.0 GET (the answer then comes without chunked encoding) of `path` at `url`.
@@ -204,7 +327,8 @@ mod tests {
             ),
             (
                 "prometheus:Watchdog:",
-                IssueLevel::Warning,
+                // severity info (plan 5.2): its level, not its code, changed with the annotations
+                IssueLevel::Info,
                 "Prometheus evaluates its rules",
             ),
         ];
@@ -213,6 +337,52 @@ mod tests {
             .map(|(code, level, message)| (code.to_owned(), level, message.to_owned()))
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_dashboard_is_linked_only_as_a_path_into_grafana() {
+        let since = Some("2026-12-01T13:32:10Z".parse().unwrap());
+        let link = |path: &str| dashboard_link("https://grafana.example.org/", path, None, since);
+        assert_eq!(
+            link("/d/house-router/router").unwrap().url,
+            "https://grafana.example.org/d/house-router/router?from=1796128330000&to=now"
+        );
+        assert_eq!(
+            dashboard_link(
+                "https://g.example.org",
+                "/d/x/y?var-a=b",
+                Some("[A] title"),
+                None
+            ),
+            Some(Link {
+                title: "A title".to_owned(),
+                url: "https://g.example.org/d/x/y?var-a=b".to_owned()
+            })
+        );
+        for refused in [
+            "https://evil.example.org/d/x",
+            "d/x",
+            "//evil.example.org/d/x",
+            "/d//evil",
+            "/d/../login",
+            "/d/x y",
+            "/d/x\"",
+            "/d/x)",
+            "/login",
+        ] {
+            assert_eq!(link(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn settle_durations_are_read_as_prometheus_writes_them() {
+        assert_eq!(duration_secs("30m"), Some(1800));
+        assert_eq!(duration_secs("1h30m"), Some(5400));
+        assert_eq!(duration_secs("90s"), Some(90));
+        assert_eq!(duration_secs("2d"), Some(172800));
+        for bad in ["", "30", "m", "soon", "500ms", "-5m"] {
+            assert_eq!(duration_secs(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -239,10 +409,14 @@ mod tests {
             let answer = format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
             s.write_all(answer.as_bytes()).await.unwrap();
         });
-        let issues = firing(&format!("http://127.0.0.1:{port}"), Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].code, "prometheus:TargetDown:job=loki");
+        let alerts = firing(
+            &format!("http://127.0.0.1:{port}"),
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].issue.code, "prometheus:TargetDown:job=loki");
     }
 }

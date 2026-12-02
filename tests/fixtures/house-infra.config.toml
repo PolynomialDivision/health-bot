@@ -64,6 +64,10 @@ url = "http://prometheus:9090"
 [alerts]
 cooldown_secs = 86400
 
+# The links under an alert: its dashboard in Grafana (stack_url.grafana).
+[links]
+grafana_url = "https://grafana.example.org"
+
 # stacks/backup writes state/last-success after every complete run (docs/BACKUPS.md): a night
 # without one (a failed dump, an unreadable file, a stale tuwunel backup) is reported here.
 [[backups]]

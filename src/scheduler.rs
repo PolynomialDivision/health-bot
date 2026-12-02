@@ -187,17 +187,25 @@ impl Ledger for Reports<'_> {
 /// Prometheus' firing alerts, read on their own (also when the host's snapshot fails), and
 /// whether they could be read. Unreachable is reported after three failed reads in a row: one
 /// slow answer or a restart of Prometheus is no news.
-async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, bool) {
+async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, alerts::Details, bool) {
     let Some(prom) = &ctx.config.prometheus else {
-        return (Vec::new(), true);
+        return (Vec::new(), alerts::Details::new(), true);
     };
-    match prometheus::firing(&prom.url, std::time::Duration::from_secs(prom.timeout_secs)).await {
+    let timeout = std::time::Duration::from_secs(prom.timeout_secs);
+    let grafana = ctx.config.links.grafana_url.as_deref();
+    match prometheus::firing(&prom.url, timeout, grafana).await {
         Ok(firing) => {
             ctx.state
                 .change(|state| state.prometheus_failures = 0)
                 .await
                 .ok();
-            (firing, true)
+            let mut issues = Vec::new();
+            let mut details = alerts::Details::new();
+            for alert in firing {
+                details.insert(alert.issue.code.clone(), alert.detail);
+                issues.push(alert.issue);
+            }
+            (issues, details, true)
         }
         Err(e) => {
             warn!("Prometheus alerts not read: {e:#}");
@@ -214,7 +222,7 @@ async fn prometheus_issues(ctx: &BotContext) -> (Vec<HealthIssue>, bool) {
             } else {
                 Vec::new()
             };
-            (issues, false)
+            (issues, alerts::Details::new(), false)
         }
     }
 }
@@ -255,7 +263,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
         None => return (Round::Idle, None),
     };
 
-    let (prom_issues, prom_seen) = prometheus_issues(ctx).await;
+    let (prom_issues, details, prom_seen) = prometheus_issues(ctx).await;
     let mut round = Round::Done;
     if !prom_seen {
         round.problem("Prometheus alerts not read");
@@ -275,7 +283,8 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
             };
             let mut issues = vec![ssh_unavailable(&e)];
             issues.extend(prom_issues);
-            alerts::process_alerts(ctx, &issues, &ctx.config.unraid.name, &host_unknown).await;
+            let server = &ctx.config.unraid.name;
+            alerts::process_alerts(ctx, &issues, &details, server, &host_unknown).await;
             round.problem(format!("snapshot collection failed: {e:#}"));
             return (round, None);
         }
@@ -303,7 +312,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>) {
             || unread_container(docker_read, code)
             || unread_smart(&unread_disks, code)
     };
-    alerts::process_alerts(ctx, &issues, &snap.provider, &unknown).await;
+    alerts::process_alerts(ctx, &issues, &details, &snap.provider, &unknown).await;
 
     // Parity and backup transition events
     notify_parity_events(ctx, unraid).await;
