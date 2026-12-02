@@ -267,6 +267,11 @@ pub struct AlertsConfig {
     /// as a button. Only with `one_message`.
     #[serde(default = "yes")]
     pub mute_reaction: bool,
+    /// A critical alert, and one that was repeated, gets a short "✅ resolved after …" notice
+    /// in its message's thread when it is resolved, besides the quiet edit. Only with
+    /// `one_message`.
+    #[serde(default = "yes")]
+    pub resolved_notice: bool,
 }
 
 impl AlertsConfig {
@@ -282,6 +287,7 @@ impl Default for AlertsConfig {
             cooldown_secs: default_cooldown(),
             one_message: yes(),
             mute_reaction: yes(),
+            resolved_notice: yes(),
         }
     }
 }

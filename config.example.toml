@@ -101,6 +101,10 @@ one_message = true
 # and the same alert raised anew later is a new message. The bot puts a 🔕 under
 # each alert message as a button. Only with one_message.
 mute_reaction = true
+# A critical alert, and one that was repeated, also gets a short "✅ … (resolved
+# after …)" notice in its message's thread once it is resolved (the edit of the
+# line notifies nobody). Only with one_message.
+resolved_notice = true
 
 # ── Links under an alert ──────────────────────────────────────────────────────
 # A Prometheus alert whose rule has a `dashboard` annotation (a path such as

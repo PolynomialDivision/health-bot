@@ -1310,7 +1310,11 @@ async fn before_a_watchdog_was_seen_an_empty_answer_resolves_as_before() {
                 "$sent-1",
                 "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
             ),
-            taken_back("$sent-2")
+            taken_back("$sent-2"),
+            in_thread(
+                "$sent-1",
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
+            )
         ]
     );
     assert_eq!(bench.saved().get("watchdog_seen"), None);
@@ -1382,14 +1386,20 @@ async fn each_alert_settles_after_its_own_time() {
     bench.poll(&mut polls, LATER).await;
     assert_eq!(
         sends(&bench, 2).await,
-        [edit(
-            "$sent-1",
-            &format!(
-                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 2h 54m)\n\n\
+        [
+            edit(
+                "$sent-1",
+                &format!(
+                    "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 2h 54m)\n\n\
                  {AP_HEAD}, {}\n{AP_LINES}",
-                since(&polls, AP_SINCE)
+                    since(&polls, AP_SINCE)
+                )
+            ),
+            in_thread(
+                "$sent-1",
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 2h 54m)"
             )
-        )]
+        ]
     );
 }
 
@@ -1420,7 +1430,11 @@ async fn after_prometheus_restarted_nothing_ends_for_a_while() {
                 "$sent-1",
                 "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
             ),
-            taken_back("$sent-2")
+            taken_back("$sent-2"),
+            in_thread(
+                "$sent-1",
+                "✅ **NAS**: wiki does not answer: for 5 minutes (resolved after 1h 29m)"
+            )
         ]
     );
 }
@@ -1758,4 +1772,66 @@ async fn the_quiet_command_wants_a_group_and_a_duration_and_one_at_a_time() {
         now.starts_with("🔧 Quiet until ") && now.ends_with("for all: 0 held so far."),
         "{now}"
     );
+}
+
+// ── The notice of a resolution ──────────────────────────────────────────────────
+
+/// Plan 6.8: besides the quiet edit, a critical alert and one that was repeated get a short
+/// notice in the thread when resolved; a warning never repeated gets none.
+#[tokio::test]
+async fn a_critical_or_repeated_alert_resolved_is_also_a_notice_in_the_thread() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["ApUplinkDowngraded", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    // not repeated: the edit only
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    let resolved =
+        "✅ **ap-example**: uplink at 100 Mbit/s instead of 1 Gbit/s (resolved after 1h 29m)";
+    assert_eq!(
+        sends(&bench, 2).await,
+        [edit("$sent-1", resolved), taken_back("$sent-2")]
+    );
+    // again, repeated once: the edit and a notice
+    prometheus.firing(&["ApUplinkDowngraded", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 4).await.len(),
+        3,
+        "a message, its button, a repeat"
+    );
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    let message = polls.context().state.read(|s| s.alert_messages.len() - 1);
+    polls
+        .context()
+        .state
+        .change(|s| {
+            s.alert_messages[message].raised = Utc::now() - Duration::minutes(180);
+            for since in s.resolved_since.values_mut() {
+                *since = Utc::now() - Duration::minutes(91);
+            }
+        })
+        .await
+        .unwrap();
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 7).await,
+        [
+            edit("$sent-5", resolved),
+            taken_back("$sent-6"),
+            in_thread("$sent-5", resolved)
+        ]
+    );
+    let notice = &sent_since(&bench, 9).await[0];
+    assert_eq!(notice.content["msgtype"], "m.notice");
+    assert_eq!(notice.content["m.mentions"], json!({}));
 }

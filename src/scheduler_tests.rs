@@ -118,8 +118,15 @@ impl Bench {
     }
 
     /// [`Bench::start`] watching `provider`.
+    /// Resolved alerts get no notice in their thread here (`resolved_notice = false`, as before
+    /// it): the tests of that are on [`Bench::start_configured`].
     pub(crate) async fn start_with(&self, provider: impl Provider + 'static) -> Polls {
-        self.start_configured(provider, |config| config).await
+        self.start_configured(provider, |config| {
+            let off = config.replace("resolved_notice = true", "resolved_notice = false");
+            assert_ne!(off, config);
+            off
+        })
+        .await
     }
 
     /// [`Bench::start_with`] on the example config as `edit` changes it.

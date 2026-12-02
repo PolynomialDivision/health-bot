@@ -52,6 +52,8 @@ const KEEP_RESOLVED: chrono::Duration = chrono::Duration::days(7);
 const REPEAT: &str = "/repeat";
 /// A quiet's message: its name starts so.
 pub const QUIET: &str = "quiet:";
+/// The notice in its thread that alerts on an alert message are resolved.
+const RESOLVED: &str = "/resolved";
 /// The note in its thread that alerts joined an alert message.
 const JOINED: &str = "/joined";
 /// At most this many alerts on one message (its size): further ones are a new message.
@@ -59,7 +61,7 @@ pub const MAX_LINES: usize = 20;
 
 /// Whether `id` is a note in an alert message's thread (posted once, never edited).
 fn is_note(id: &str) -> bool {
-    id.ends_with(REPEAT) || id.ends_with(JOINED)
+    id.ends_with(REPEAT) || id.ends_with(JOINED) || id.ends_with(RESOLVED)
 }
 /// The alert messages' outbox in the store, and its queue in the status file.
 pub const OUTBOX_FILE: &str = "alerts-outbox.json";
@@ -129,6 +131,7 @@ pub async fn process_alerts(
             server: server_name.to_owned(),
             message: issue.message.clone(),
             resolved: None,
+            repeats: 0,
             raised: None,
             detail: details.get(&issue.code).cloned(),
         };
@@ -217,6 +220,7 @@ async fn hold_for_quiet<'a>(
                         server: server_name.to_owned(),
                         message: issue.message.clone(),
                         resolved: None,
+                        repeats: 0,
                         raised: Some(now),
                         detail: details.get(&issue.code).cloned(),
                     });
@@ -447,6 +451,10 @@ impl live::Source for AlertMessages {
             return Some(View::new(
                 format::message(quiet_text(&quiet, self.zone)).notice(),
             ));
+        }
+        if let Some(of) = id.strip_suffix(RESOLVED) {
+            let message = self.message(of).filter(|m| m.room == room)?;
+            return resolved_view(&message, purpose, self.zone);
         }
         if let Some(of) = id.strip_suffix(JOINED) {
             let message = self.message(of).filter(|m| m.room == room)?;
@@ -695,6 +703,38 @@ fn headline(line: &AlertLine, detail: Option<&Detail>) -> Vec<Piece> {
     }
 }
 
+/// The notice in `message`'s thread that alerts on it are resolved: each line as the edit shows
+/// it (plan 6.8).
+fn resolved_view(message: &AlertMessage, purpose: Purpose, zone: Zone) -> Option<View> {
+    if purpose != Purpose::Post {
+        return None;
+    }
+    let root = message.event.as_ref()?;
+    let mut pieces = Vec::new();
+    for code in &message.resolved_note {
+        let Some(line) = message
+            .lines
+            .iter()
+            .rev()
+            .find(|l| &l.code == code && l.resolved.is_some())
+        else {
+            continue;
+        };
+        if !pieces.is_empty() {
+            pieces.push(Piece::Markup("\n".to_owned()));
+        }
+        pieces.extend(entry(line, message.raised, zone));
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    Some(View::new(
+        format::message(into_text(pieces))
+            .notice()
+            .thread_fallback(root, root),
+    ))
+}
+
 /// The note in `message`'s thread that alerts joined it: their headlines, quiet (a notice).
 fn joined_view(message: &AlertMessage, purpose: Purpose) -> Option<View> {
     if purpose != Purpose::Post {
@@ -842,6 +882,7 @@ async fn on_one_message(
     forgotten: &HashMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
+    let notice = ctx.config.alerts.resolved_notice;
     // resolved: the lines whose issue the state forgot (also one forgotten while this was
     // switched off), and messages long resolved let go
     let changed = ctx
@@ -852,15 +893,32 @@ async fn on_one_message(
             for message in &mut state.alert_messages {
                 // an event's line stays as it was raised: nothing to edit for it
                 let mut changed = false;
+                let mut noted = Vec::new();
                 for line in &mut message.lines {
                     if line.resolved.is_none() && !alerted.contains_key(&line.code) {
                         line.resolved = Some(forgotten.get(&line.code).copied().unwrap_or(now));
                         changed |= !line.is_event();
+                        // a critical one, or one that was repeated: a notice in the thread too
+                        if !line.is_event()
+                            && (line.level == IssueLevel::Critical || line.repeats > 0)
+                        {
+                            noted.push(line.code.clone());
+                        }
                     }
                 }
                 if changed {
                     if let Some(event) = &message.event {
-                        edited.push((message.id.clone(), message.room.clone(), event.clone()));
+                        if !noted.is_empty() && notice {
+                            message.resolved_note = noted.clone();
+                        } else {
+                            noted.clear();
+                        }
+                        edited.push((
+                            message.id.clone(),
+                            message.room.clone(),
+                            event.clone(),
+                            noted,
+                        ));
                     }
                 }
             }
@@ -886,11 +944,29 @@ async fn on_one_message(
     for (room, event) in dropped {
         live.forget(&room, &event);
     }
-    for (id, room, event) in edited {
+    for (id, room, event, noted) in edited {
         info!(event_id = %event, "Alert resolved: editing its message");
         // a homeserver that is away: the edit waits in the outbox (also across a restart)
         if let Err(error) = live.update(&id, &room).await {
             warn!(event_id = %event, "Alert message not edited: {error:#}");
+        }
+        if noted.is_empty() {
+            continue;
+        }
+        let key = SendKey::new(
+            "health:resolved",
+            Occurrence::id(format!(
+                "{id}:{}:{}",
+                noted.join(","),
+                now.timestamp_millis()
+            )),
+        );
+        let note = format!("{id}{RESOLVED}");
+        if let Err(error) = live
+            .show_as(&note, &room, Show::anew(false).keyed(key))
+            .await
+        {
+            warn!(event_id = %event, "Notice of the resolved alerts not sent: {error:#}");
         }
     }
 
@@ -973,6 +1049,7 @@ async fn raise(
                 server: server_name.to_owned(),
                 message: issue.message.clone(),
                 resolved: None,
+                repeats: 0,
                 raised: None,
                 detail: details.get(&issue.code).cloned(),
             })
@@ -981,6 +1058,7 @@ async fn raise(
         repeated: Vec::new(),
         repeated_detail: HashMap::new(),
         joined: Vec::new(),
+        resolved_note: Vec::new(),
     };
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
     info!(?codes, "Sending alert");
@@ -1028,6 +1106,7 @@ async fn join(
                     server: server_name.to_owned(),
                     message: issue.message.clone(),
                     resolved: None,
+                    repeats: 0,
                     raised: Some(now),
                     detail: details.get(&issue.code).cloned(),
                 }));
@@ -1126,6 +1205,11 @@ async fn repeat(
             if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
                 m.repeated = repeated;
                 m.repeated_detail = repeated_detail;
+                for line in m.lines.iter_mut().filter(|l| l.resolved.is_none()) {
+                    if codes.contains(&line.code.as_str()) {
+                        line.repeats += 1;
+                    }
+                }
             }
         })
         .await;
@@ -1158,6 +1242,7 @@ mod tests {
             server: "NAS".to_owned(),
             message: alert.issue.message.clone(),
             resolved: None,
+            repeats: 0,
             raised: None,
             detail: Some(alert.detail.clone()),
         }
@@ -1174,6 +1259,7 @@ mod tests {
             repeated: Vec::new(),
             repeated_detail: HashMap::new(),
             joined: Vec::new(),
+            resolved_note: Vec::new(),
         }
     }
 

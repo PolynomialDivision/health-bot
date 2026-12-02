@@ -127,6 +127,13 @@ pub struct AlertMessage {
     /// thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joined: Vec<String>,
+    /// The alerts resolved last whose resolution is a note in its thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_note: Vec<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One alert on an [`AlertMessage`].
@@ -140,6 +147,9 @@ pub struct AlertLine {
     /// Since when it is gone, once it is resolved (gone for the grace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<DateTime<Utc>>,
+    /// How often it was repeated (its resolution is then also a note in the thread).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeats: u32,
     /// When it joined its message, if later than the message was raised (grouping).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raised: Option<DateTime<Utc>>,
