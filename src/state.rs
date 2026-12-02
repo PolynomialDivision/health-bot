@@ -88,6 +88,10 @@ pub struct AlertMessage {
     /// ignores it and shows `repeated`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub repeated_detail: HashMap<String, Detail>,
+    /// The alerts that joined it last (their group's or parent's message), for the note in its
+    /// thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
 }
 
 /// One alert on an [`AlertMessage`].
@@ -101,6 +105,9 @@ pub struct AlertLine {
     /// Since when it is gone, once it is resolved (gone for the grace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<DateTime<Utc>>,
+    /// When it joined its message, if later than the message was raised (grouping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised: Option<DateTime<Utc>>,
     /// A Prometheus alert's parts as it was raised (none: a host issue, or a line of the image
     /// before, shown as `message`). The image before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +168,16 @@ impl AlertMessage {
         self.lines
             .iter()
             .any(|line| line.resolved.is_none() && !line.is_event())
+    }
+
+    /// The groups of its active alerts: an alert of one of them, or whose parent is one, joins
+    /// it.
+    pub fn open_groups(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .filter(|line| line.resolved.is_none())
+            .filter_map(|line| line.detail.as_ref()?.group.as_deref())
+            .collect()
     }
 
     /// The alert of `code` on it that is not resolved yet.

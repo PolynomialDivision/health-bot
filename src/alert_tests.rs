@@ -1492,3 +1492,83 @@ async fn a_blinded_groups_alerts_are_held_not_resolved() {
         "{edits:?}"
     );
 }
+
+// ── Grouping ────────────────────────────────────────────────────────────────────
+
+/// A critical alert with a subject, group and parent (placeholder names).
+fn grouped(name: &str, subject: &str, summary: &str, group: &str, parent: &str) -> Value {
+    json!({
+        "labels": {"alertname": name, "severity": "critical", "device": subject},
+        "annotations": {"summary": summary, "subject": subject, "group": group,
+                        "parent": parent, "kind": "state", "settle": "5m"},
+        "state": "firing", "activeAt": "2026-12-01T13:45:00Z", "value": "1e+00"
+    })
+}
+
+/// Plan 6.3 and scenario 5: an alert whose group or parent has an open message joins it as a
+/// further line (a quiet edit and a notice in its thread), not a message of its own; an alert
+/// of no open group is a new message.
+#[tokio::test]
+async fn an_alert_of_an_open_group_or_its_parent_joins_that_message() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    let switch_down = grouped(
+        "SwitchDown",
+        "sw-example",
+        "does not answer pings",
+        "switch/sw-example",
+        "",
+    );
+    prometheus.firing_raw(vec![switch_down.clone(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let at = since(&polls, "2026-12-01T13:45:00Z");
+    let switch_line = format!("🔴 **sw-example**: does not answer pings, {at}");
+    assert_eq!(
+        sends(&bench, 0).await,
+        [post(&switch_line), button("$sent-1")]
+    );
+    let ap_down = grouped(
+        "ApDown",
+        "ap-example",
+        "is not connected to the controller",
+        "ap/ap-example",
+        "switch/sw-example",
+    );
+    prometheus.firing_raw(vec![
+        switch_down,
+        ap_down,
+        fixture_alert("ServiceDown"),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            edit(
+                "$sent-1",
+                &format!(
+                    "{switch_line}\n🔴 **ap-example**: is not connected to the controller, {at}"
+                )
+            ),
+            in_thread(
+                "$sent-1",
+                "➕ **Joined this alert**\n🔴 **ap-example**: is not connected to the controller"
+            ),
+            post(WIKI),
+            button("$sent-5"),
+        ]
+    );
+    let sent = sent_since(&bench, 2).await;
+    assert_eq!(
+        sent[0].content["m.mentions"],
+        json!({}),
+        "the edit is quiet"
+    );
+    assert_eq!(sent[1].content["msgtype"], "m.notice", "the note is quiet");
+    // nothing new in the next round
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sent_since(&bench, 6).await.len(), 0);
+}

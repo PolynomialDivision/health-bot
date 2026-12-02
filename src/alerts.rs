@@ -50,6 +50,15 @@ pub const MUTED_FOR: chrono::Duration = chrono::Duration::hours(24);
 const KEEP_RESOLVED: chrono::Duration = chrono::Duration::days(7);
 /// The live message of an alert message's repeat in its thread: its name and this.
 const REPEAT: &str = "/repeat";
+/// The note in its thread that alerts joined an alert message.
+const JOINED: &str = "/joined";
+/// At most this many alerts on one message (its size): further ones are a new message.
+pub const MAX_LINES: usize = 20;
+
+/// Whether `id` is a note in an alert message's thread (posted once, never edited).
+fn is_note(id: &str) -> bool {
+    id.ends_with(REPEAT) || id.ends_with(JOINED)
+}
 /// The alert messages' outbox in the store, and its queue in the status file.
 pub const OUTBOX_FILE: &str = "alerts-outbox.json";
 const OUTBOX_QUEUE: &str = "alert messages";
@@ -117,6 +126,7 @@ pub async fn process_alerts(
             server: server_name.to_owned(),
             message: issue.message.clone(),
             resolved: None,
+            raised: None,
             detail: details.get(&issue.code).cloned(),
         };
         let now = Utc::now();
@@ -246,6 +256,10 @@ impl live::Source for AlertMessages {
     }
 
     async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        if let Some(of) = id.strip_suffix(JOINED) {
+            let message = self.message(of).filter(|m| m.room == room)?;
+            return joined_view(&message, purpose);
+        }
         if let Some(of) = id.strip_suffix(REPEAT) {
             let message = self.message(of).filter(|m| m.room == room)?;
             return repeat_view(&message, purpose);
@@ -264,7 +278,7 @@ impl live::Source for AlertMessages {
     }
 
     async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
-        if id.ends_with(REPEAT) {
+        if is_note(id) {
             return;
         }
         self.change(id, room, |message| message.event = Some(event.to_owned()))
@@ -272,7 +286,7 @@ impl live::Source for AlertMessages {
     }
 
     async fn buttons_placed(&self, id: &str, room: &RoomId, _event: &EventId, buttons: &Buttons) {
-        if id.ends_with(REPEAT) {
+        if is_note(id) {
             return;
         }
         let buttons = buttons.clone();
@@ -371,6 +385,7 @@ fn several_lines(pieces: &[Piece]) -> bool {
 /// 📈 [<title>](<grafana_url><dashboard>&from=…&to=now)
 /// ```
 fn entry(line: &AlertLine, raised: DateTime<Utc>, zone: Zone) -> Vec<Piece> {
+    let raised = line.raised.unwrap_or(raised);
     // an event reads as it was raised, also once it is over
     let resolved = line.resolved.filter(|_| !line.is_event());
     let resolved_after = resolved.map(|gone| {
@@ -442,6 +457,55 @@ fn sentence(text: &str) -> String {
         true => text.to_owned(),
         false => format!("{text}."),
     }
+}
+
+/// The headline of an alert: `🟡 **<subject>**: <summary>`, or its line as before.
+fn headline(line: &AlertLine, detail: Option<&Detail>) -> Vec<Piece> {
+    match detail {
+        Some(Detail {
+            subject: Some(subject),
+            summary,
+            ..
+        }) => vec![
+            Piece::Markup(format!("{} ", line.level.emoji())),
+            Piece::Bold(subject.clone()),
+            Piece::Plain(format!(": {summary}")),
+        ],
+        Some(_) => vec![
+            Piece::Markup(format!("{} ", line.level.emoji())),
+            Piece::Bold(line.server.clone()),
+            Piece::Plain(format!(": {}", line.message)),
+        ],
+        None => vec![Piece::Markup(alert_line(
+            &line.level,
+            &line.server,
+            &line.message,
+        ))],
+    }
+}
+
+/// The note in `message`'s thread that alerts joined it: their headlines, quiet (a notice).
+fn joined_view(message: &AlertMessage, purpose: Purpose) -> Option<View> {
+    if purpose != Purpose::Post {
+        return None;
+    }
+    let root = message.event.as_ref()?;
+    let mut pieces = vec![Piece::Markup("➕ **Joined this alert**".to_owned())];
+    for code in &message.joined {
+        let Some(line) = message.active(code) else {
+            continue;
+        };
+        pieces.push(Piece::Markup("\n".to_owned()));
+        pieces.extend(headline(line, line.detail.as_ref()));
+    }
+    if pieces.len() == 1 {
+        return None;
+    }
+    Some(View::new(
+        format::message(into_text(pieces))
+            .notice()
+            .thread_fallback(root, root),
+    ))
 }
 
 /// The newest repeat of `message` in its thread: its alerts that are still active, as they
@@ -633,8 +697,38 @@ async fn on_one_message(
         }
     }
 
-    if !new.is_empty() {
-        raise(ctx, live, &new, details, server_name, &messages).await;
+    // a new alert whose group (or parent) has an open message joins it (plan 6.3)
+    let mut joins: Vec<(&AlertMessage, Vec<&HealthIssue>)> = Vec::new();
+    let mut alone = Vec::new();
+    for issue in new {
+        let keys: Vec<&str> = details
+            .get(&issue.code)
+            .map(|d| {
+                d.group
+                    .iter()
+                    .chain(&d.parent)
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open = messages.iter().find(|m| {
+            m.room == ctx.alert_room_id
+                && m.lines.len() < MAX_LINES
+                && m.open_groups().iter().any(|g| keys.contains(g))
+        });
+        match open {
+            Some(message) => match joins.iter_mut().find(|(m, _)| m.id == message.id) {
+                Some((_, issues)) => issues.push(issue),
+                None => joins.push((message, vec![issue])),
+            },
+            None => alone.push(issue),
+        }
+    }
+    for (message, issues) in joins {
+        join(ctx, live, message, &issues, details, server_name, now).await;
+    }
+    if !alone.is_empty() {
+        raise(ctx, live, &alone, details, server_name, &messages).await;
     }
     for (message, issues) in repeats {
         repeat(ctx, live, message, &issues, details, server_name, now).await;
@@ -668,12 +762,14 @@ async fn raise(
                 server: server_name.to_owned(),
                 message: issue.message.clone(),
                 resolved: None,
+                raised: None,
                 detail: details.get(&issue.code).cloned(),
             })
             .collect(),
         buttons: None,
         repeated: Vec::new(),
         repeated_detail: HashMap::new(),
+        joined: Vec::new(),
     };
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
     info!(?codes, "Sending alert");
@@ -692,6 +788,67 @@ async fn raise(
     }
     if let Err(error) = live.show(&id, &ctx.alert_room_id).await {
         warn!(?codes, "Alert not sent: {error:#}");
+    }
+}
+
+/// The new alerts `issues` as further lines of the open `message` of their group: the message
+/// edited quietly, and a note in its thread naming them.
+async fn join(
+    ctx: &BotContext,
+    live: &Live<AlertMessages>,
+    message: &AlertMessage,
+    issues: &[&HealthIssue],
+    details: &Details,
+    server_name: &str,
+    now: DateTime<Utc>,
+) {
+    let codes: Vec<String> = issues.iter().map(|i| i.code.clone()).collect();
+    info!(?codes, id = %message.id, "Alerts join their group's message");
+    let kept = ctx
+        .state
+        .change(|state| {
+            for code in &codes {
+                state.record_alert(code);
+            }
+            if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
+                m.lines.extend(issues.iter().map(|issue| AlertLine {
+                    code: issue.code.clone(),
+                    level: issue.level.clone(),
+                    server: server_name.to_owned(),
+                    message: issue.message.clone(),
+                    resolved: None,
+                    raised: Some(now),
+                    detail: details.get(&issue.code).cloned(),
+                }));
+                m.joined = codes.clone();
+            }
+        })
+        .await;
+    if let Err(not_saved) = kept {
+        warn!("Failed to save the alert state: {}", not_saved.error);
+    }
+    // not out yet: it goes out with them
+    let Some(event) = &message.event else {
+        return;
+    };
+    if let Err(error) = live.update(&message.id, &message.room).await {
+        warn!(event_id = %event, "Alert message not edited: {error:#}");
+    }
+    let key = SendKey::new(
+        "health:joined",
+        Occurrence::id(format!(
+            "{}:{}:{}",
+            message.id,
+            codes.join(","),
+            now.timestamp_millis()
+        )),
+    );
+    let id = format!("{}{JOINED}", message.id);
+    if let Err(error) = live
+        .show_as(&id, &message.room, Show::anew(false).keyed(key))
+        .await
+    {
+        warn!(?codes, "Note of the joined alerts not sent: {error:#}");
     }
 }
 
@@ -790,6 +947,7 @@ mod tests {
             server: "NAS".to_owned(),
             message: alert.issue.message.clone(),
             resolved: None,
+            raised: None,
             detail: Some(alert.detail.clone()),
         }
     }
@@ -804,6 +962,7 @@ mod tests {
             buttons: None,
             repeated: Vec::new(),
             repeated_detail: HashMap::new(),
+            joined: Vec::new(),
         }
     }
 
