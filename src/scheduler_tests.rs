@@ -368,6 +368,7 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         backups_initialized: true,
         // not written while empty: the file reads as before
         alert_messages: Vec::new(),
+        quiets: Vec::new(),
     };
     assert_eq!(serde_json::to_string_pretty(&state).unwrap(), EVERY_FIELD);
 

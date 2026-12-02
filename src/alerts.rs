@@ -25,7 +25,7 @@ use crate::{
     context::BotContext,
     format,
     providers::unraid::types::{HealthIssue, IssueLevel},
-    state::{AlertLine, AlertMessage, Detail, State},
+    state::{AlertLine, AlertMessage, Detail, Quiet, State},
 };
 
 /// The Prometheus alerts' annotations by code (host issues have none).
@@ -50,6 +50,8 @@ pub const MUTED_FOR: chrono::Duration = chrono::Duration::hours(24);
 const KEEP_RESOLVED: chrono::Duration = chrono::Duration::days(7);
 /// The live message of an alert message's repeat in its thread: its name and this.
 const REPEAT: &str = "/repeat";
+/// A quiet's message: its name starts so.
+pub const QUIET: &str = "quiet:";
 /// The note in its thread that alerts joined an alert message.
 const JOINED: &str = "/joined";
 /// At most this many alerts on one message (its size): further ones are a new message.
@@ -111,6 +113,7 @@ pub async fn process_alerts(
             })
         })
         .collect();
+    let due = hold_for_quiet(ctx, due, issues, details, server_name, unknown, now).await;
 
     if let Some(live) = &ctx.alerts {
         on_one_message(ctx, live, &due, details, server_name, &forgotten, now).await;
@@ -142,6 +145,179 @@ pub async fn process_alerts(
                 .ok();
         }
     }
+}
+
+// ── Quiet (maintenance) ─────────────────────────────────────────────────────
+
+/// The longest quiet `!health quiet` sets.
+pub const QUIET_AT_MOST: chrono::Duration = chrono::Duration::days(7);
+
+/// Plan 6.6: while a quiet holds, the `due` alerts it covers that are on no message yet are
+/// held on its message instead of raised (not recorded: at its end, those still active are due
+/// and raised as usual); the others are returned. A quiet whose time ran out is ended first.
+/// Its message lists what it holds, edited quietly as they come and go.
+async fn hold_for_quiet<'a>(
+    ctx: &BotContext,
+    due: Vec<&'a HealthIssue>,
+    issues: &[HealthIssue],
+    details: &Details,
+    server_name: &str,
+    unknown: &(dyn Fn(&str) -> bool + Sync),
+    now: DateTime<Utc>,
+) -> Vec<&'a HealthIssue> {
+    let changed = ctx
+        .state
+        .change(|state| {
+            let mut ended = Vec::new();
+            for quiet in &mut state.quiets {
+                if quiet.ended.is_none() && quiet.until <= now {
+                    quiet.ended = Some(now);
+                    ended.push(quiet.id.clone());
+                }
+            }
+            state
+                .quiets
+                .retain(|q| q.ended.is_none_or(|e| now - e < KEEP_RESOLVED));
+            let running = state.quiets.iter().find(|q| q.ended.is_none()).cloned();
+            (ended, running)
+        })
+        .await;
+    let (ended, running) = changed.unwrap_or_else(|not_saved| {
+        warn!("Failed to save the quiet: {}", not_saved.error);
+        not_saved.value
+    });
+    for id in ended {
+        info!(%id, "Quiet over: what it held and is still active is raised now");
+        show_quiet(ctx, &id).await;
+    }
+    let Some(quiet) = running else {
+        return due;
+    };
+    let on_message = |code: &str| {
+        ctx.state
+            .read(|s| s.alert_messages.iter().any(|m| m.active(code).is_some()))
+    };
+    let group = |code: &str| details.get(code).and_then(|d| d.group.clone());
+    let (held, due): (Vec<&HealthIssue>, Vec<&HealthIssue>) = due
+        .into_iter()
+        .partition(|issue| quiet.holds(group(&issue.code).as_deref()) && !on_message(&issue.code));
+    let active: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
+    let changed = ctx
+        .state
+        .change(|state| {
+            let Some(q) = state.quiets.iter_mut().find(|q| q.id == quiet.id) else {
+                return false;
+            };
+            let mut changed = false;
+            for issue in &held {
+                if !q.held.iter().any(|line| line.code == issue.code) {
+                    q.held.push(AlertLine {
+                        code: issue.code.clone(),
+                        level: issue.level.clone(),
+                        server: server_name.to_owned(),
+                        message: issue.message.clone(),
+                        resolved: None,
+                        raised: Some(now),
+                        detail: details.get(&issue.code).cloned(),
+                    });
+                    changed = true;
+                }
+            }
+            for line in &mut q.held {
+                if unknown(&line.code) {
+                    continue;
+                }
+                match (active.contains(&line.code.as_str()), line.resolved) {
+                    (false, None) => line.resolved = Some(now),
+                    (true, Some(_)) => line.resolved = None,
+                    _ => continue,
+                }
+                changed = true;
+            }
+            changed
+        })
+        .await
+        .unwrap_or_else(|not_saved| not_saved.value);
+    if changed {
+        show_quiet(ctx, &quiet.id).await;
+    }
+    due
+}
+
+/// The quiet `id`'s message brought up to date (posted, if it is not out yet).
+pub async fn show_quiet(ctx: &BotContext, id: &str) {
+    let Some(live) = &ctx.alerts else {
+        return;
+    };
+    let Some(quiet) = ctx
+        .state
+        .read(|s| s.quiets.iter().find(|q| q.id == id).cloned())
+    else {
+        return;
+    };
+    let shown = match quiet.event {
+        Some(_) => live.update(id, &quiet.room).await,
+        None => live.show(id, &quiet.room).await,
+    };
+    if let Err(error) = shown {
+        warn!(%id, "Quiet message not shown: {error:#}");
+    }
+}
+
+/// A time of a quiet in the bot's zone: the time on the day it began, the day too after.
+pub fn quiet_time(at: DateTime<Utc>, started: DateTime<Utc>, zone: Zone) -> String {
+    since_label(at, started, zone)
+}
+
+/// What a quiet's message shows: while it runs, until when, its scope, and the alerts it holds
+/// that are still active; once over, how many it held and how many are raised now.
+fn quiet_text(quiet: &Quiet, zone: Zone) -> Text {
+    let scope = match &quiet.reason {
+        Some(reason) => format!("{} ({reason})", quiet.scope),
+        None => quiet.scope.clone(),
+    };
+    let active: Vec<&AlertLine> = quiet.held.iter().filter(|l| l.resolved.is_none()).collect();
+    let alerts = |n: usize| match n {
+        1 => "1 alert".to_owned(),
+        n => format!("{n} alerts"),
+    };
+    let mut pieces = match quiet.ended {
+        None => vec![
+            Piece::Markup(format!(
+                "🔧 **Quiet until {}**: ",
+                quiet_time(quiet.until, quiet.started, zone)
+            )),
+            Piece::Plain(format!(
+                "{scope} · {}",
+                match (quiet.held.len(), active.len()) {
+                    (0, _) => "no alert held".to_owned(),
+                    (n, m) if n == m => format!("{} held", alerts(n)),
+                    (n, m) => format!("{} held, {m} still active", alerts(n)),
+                }
+            )),
+        ],
+        Some(ended) => vec![
+            Piece::Markup(format!(
+                "🔧 **Quiet ended at {}**: ",
+                quiet_time(ended, quiet.started, zone)
+            )),
+            Piece::Plain(format!(
+                "{scope} · {}",
+                match (quiet.held.len(), active.len()) {
+                    (0, _) => "no alert was held".to_owned(),
+                    (n, 0) => format!("{} held, none still active", alerts(n)),
+                    (n, m) => format!("{} held, {m} still active and raised now", alerts(n)),
+                }
+            )),
+        ],
+    };
+    if quiet.ended.is_none() {
+        for line in active {
+            pieces.push(Piece::Markup("\n".to_owned()));
+            pieces.extend(headline(line, line.detail.as_ref()));
+        }
+    }
+    into_text(pieces)
 }
 
 /// An alert as the room reads it: `🔴 **NAS**: Array degraded`.
@@ -244,6 +420,10 @@ impl AlertMessages {
 impl live::Source for AlertMessages {
     async fn shown(&self) -> Vec<Shown> {
         self.state.read(|state| {
+            let quiets = state.quiets.iter().filter_map(|quiet| {
+                let event = quiet.event.as_ref()?;
+                Some(Shown::new(quiet.id.clone(), &quiet.room, event))
+            });
             state
                 .alert_messages
                 .iter()
@@ -251,11 +431,23 @@ impl live::Source for AlertMessages {
                     let event = message.event.as_ref()?;
                     Some(Shown::new(message.id.clone(), &message.room, event))
                 })
+                .chain(quiets)
                 .collect()
         })
     }
 
     async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        if id.starts_with(QUIET) {
+            let quiet = self.state.read(|s| {
+                s.quiets
+                    .iter()
+                    .find(|q| q.id == id && q.room == room)
+                    .cloned()
+            })?;
+            return Some(View::new(
+                format::message(quiet_text(&quiet, self.zone)).notice(),
+            ));
+        }
         if let Some(of) = id.strip_suffix(JOINED) {
             let message = self.message(of).filter(|m| m.room == room)?;
             return joined_view(&message, purpose);
@@ -279,6 +471,25 @@ impl live::Source for AlertMessages {
 
     async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
         if is_note(id) {
+            return;
+        }
+        if id.starts_with(QUIET) {
+            let event = event.to_owned();
+            let kept = self
+                .state
+                .change(|state| {
+                    if let Some(q) = state
+                        .quiets
+                        .iter_mut()
+                        .find(|q| q.id == id && q.room == room)
+                    {
+                        q.event = Some(event);
+                    }
+                })
+                .await;
+            if let Err(not_saved) = kept {
+                warn!("Failed to save the quiet's message: {}", not_saved.error);
+            }
             return;
         }
         self.change(id, room, |message| message.event = Some(event.to_owned()))

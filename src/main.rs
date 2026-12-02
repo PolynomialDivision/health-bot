@@ -66,7 +66,9 @@ async fn main() -> Result<()> {
     // ── Matrix client ─────────────────────────────────────────────────────────
     let bot = Bot::builder("health-bot", env!("CARGO_PKG_VERSION"))
         .store_path(&store_path)
-        .admin_help("!health [summary|full|disks|parity|cache|backups|docker|system|ups|alerts]")
+        .admin_help(
+            "!health [summary|full|disks|parity|cache|backups|docker|system|ups|alerts|quiet]",
+        )
         .start(&config.matrix, &config.security)
         .await?;
     let client = bot.client.clone();

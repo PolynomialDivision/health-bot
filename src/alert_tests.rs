@@ -1572,3 +1572,190 @@ async fn an_alert_of_an_open_group_or_its_parent_joins_that_message() {
     bench.poll(&mut polls, LATER).await;
     assert_eq!(sent_since(&bench, 6).await.len(), 0);
 }
+
+// ── Quiet ───────────────────────────────────────────────────────────────────────
+
+async fn command(polls: &Polls, sub: crate::commands::Sub) -> String {
+    crate::commands::handle(polls.context(), sub)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn quiet(rest: &str) -> crate::commands::Sub {
+    crate::commands::Sub::Quiet(rest.to_owned())
+}
+
+/// The quiet's time `at` as its message shows it.
+fn quiet_at(polls: &Polls, at: chrono::DateTime<Utc>) -> String {
+    let started = polls.context().state.read(|s| s.quiets[0].started);
+    crate::alerts::quiet_time(at, started, polls.context().zone)
+}
+
+/// Scenario 7: a planned restart inside `!health quiet`: one held line on the quiet's message,
+/// nothing else; an alert of another group is raised as usual; at the end nothing is raised.
+#[tokio::test]
+async fn a_planned_restart_inside_a_quiet_is_one_held_line_and_nothing_else() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    let answer = command(&polls, quiet("switch/sw-example 1h restart")).await;
+    assert!(answer.starts_with("🔧 Quiet until "), "{answer}");
+    assert!(
+        answer.contains("for switch/sw-example: its new alerts are held"),
+        "{answer}"
+    );
+    let until = polls.context().state.read(|s| s.quiets[0].until);
+    let head = format!(
+        "🔧 **Quiet until {}**: switch/sw-example (restart)",
+        quiet_at(&polls, until)
+    );
+    assert_eq!(
+        sends(&bench, 0).await,
+        [post(&format!("{head} · no alert held"))]
+    );
+    assert_eq!(
+        sent_since(&bench, 0).await[0].content["msgtype"],
+        "m.notice"
+    );
+    prometheus.firing(&["SwitchRestarted", "ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 1).await,
+        [
+            edit(
+                "$sent-1",
+                &format!("{head} · 1 alert held\n🟡 **sw-example**: sw-example has restarted")
+            ),
+            post(WIKI),
+            button("$sent-3"),
+        ]
+    );
+    // the restart is over
+    prometheus.firing(&["ServiceDown", "Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 4).await,
+        [edit(
+            "$sent-1",
+            &format!("{head} · 1 alert held, 0 still active")
+        )]
+    );
+    // ended early: nothing raised
+    command(&polls, quiet("off")).await;
+    bench.poll(&mut polls, LATER).await;
+    let ended = polls.context().state.read(|s| s.quiets[0].ended.unwrap());
+    assert_eq!(
+        sends(&bench, 5).await,
+        [edit(
+            "$sent-1",
+            &format!(
+                "🔧 **Quiet ended at {}**: switch/sw-example (restart) · 1 alert held, none still active",
+                quiet_at(&polls, ended)
+            )
+        )]
+    );
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sent_since(&bench, 6).await.len(), 0);
+}
+
+/// An alert held by a quiet and still active at its end is raised then, as usual; a critical
+/// alert of another group is never held.
+#[tokio::test]
+async fn what_a_quiet_held_and_is_still_active_is_raised_at_its_end() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing(&["Watchdog"]);
+    bench.poll(&mut polls, LATER).await;
+    command(&polls, quiet("switch/sw-example 2h")).await;
+    let down = grouped(
+        "SwitchDown",
+        "sw-example",
+        "does not answer pings",
+        "switch/sw-example",
+        "",
+    );
+    let other = grouped(
+        "SwitchDown",
+        "sw-other",
+        "does not answer pings",
+        "switch/sw-other",
+        "",
+    );
+    prometheus.firing_raw(vec![down.clone(), other, fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let sent = sends(&bench, 1).await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(
+        sent[1].3,
+        format!(
+            "🔴 **sw-other**: does not answer pings, {}",
+            since(&polls, "2026-12-01T13:45:00Z")
+        )
+    );
+    // the quiet's time is up
+    polls
+        .context()
+        .state
+        .change(|s| s.quiets[0].until = Utc::now() - Duration::minutes(1))
+        .await
+        .unwrap();
+    prometheus.firing_raw(vec![down, fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let sent = sends(&bench, 4).await;
+    assert!(sent[0].3.starts_with("🔧 **Quiet ended at "), "{sent:?}");
+    assert!(
+        sent[0]
+            .3
+            .ends_with("switch/sw-example · 1 alert held, 1 still active and raised now"),
+        "{sent:?}"
+    );
+    assert_eq!(sent[1].0, "m.room.message");
+    assert!(
+        sent[1]
+            .3
+            .starts_with("🔴 **sw-example**: does not answer pings"),
+        "{sent:?}"
+    );
+}
+
+/// What `!health quiet` refuses or tells.
+#[tokio::test]
+async fn the_quiet_command_wants_a_group_and_a_duration_and_one_at_a_time() {
+    let (bench, issues, _) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    bench.poll(&mut polls, LATER).await;
+    for bad in ["", "ap", "ap soon", "ap 30s", "ap 8d"] {
+        let answer = command(&polls, quiet(bad)).await;
+        assert!(
+            answer.starts_with("🔧 !health quiet <group|all>"),
+            "{bad}: {answer}"
+        );
+    }
+    assert_eq!(
+        command(&polls, quiet("off")).await,
+        "🔧 No quiet is running."
+    );
+    let answer = command(&polls, quiet("all 30m")).await;
+    assert!(
+        answer.contains("for all: every new alert is held"),
+        "{answer}"
+    );
+    let again = command(&polls, quiet("ap 1h")).await;
+    assert!(
+        again.starts_with("🔧 A quiet is running already"),
+        "{again}"
+    );
+    let now = command(&polls, quiet("")).await;
+    assert!(
+        now.starts_with("🔧 Quiet until ") && now.ends_with("for all: 0 held so far."),
+        "{now}"
+    );
+}

@@ -22,6 +22,8 @@ pub enum Sub {
     System,
     Ups,
     Alerts,
+    /// `!health quiet …` with what follows it.
+    Quiet(String),
     Help,
     Unknown(String),
     /// A command only admins may run, from someone else.
@@ -50,6 +52,12 @@ pub const COMMANDS: Commands = Commands::family(
         Spec::new("system", "🖥️", "CPU, RAM, uptime").admin(),
         Spec::new("ups", "🔋", "UPS battery").admin(),
         Spec::new("alerts", "🔕", "muted alerts"),
+        Spec::new(
+            "quiet",
+            "🔧",
+            "hold new alerts while you work: quiet <group|all> <duration> [reason], quiet off",
+        )
+        .admin(),
         Spec::new("help", "", "this help").aliases(&["?"]).hidden(),
     ],
 )
@@ -67,6 +75,9 @@ fn parse(body: &str) -> Option<Sub> {
 #[cfg(test)]
 fn parse_as(body: &str, is_admin: impl FnOnce() -> bool) -> Option<Sub> {
     Some(match COMMANDS.parse_as(body, is_admin) {
+        Parsed::Run(invocation) if invocation.spec.name == "quiet" => {
+            Sub::Quiet(invocation.rest.to_owned())
+        }
         Parsed::Run(invocation) => by_name(invocation.spec.name),
         Parsed::Unknown(word) => Sub::Unknown(word.to_owned()),
         Parsed::Refused(_) => Sub::NotAdmin,
@@ -77,6 +88,7 @@ fn parse_as(body: &str, is_admin: impl FnOnce() -> bool) -> Option<Sub> {
 /// The subcommand the table ([`COMMANDS`], read by the inbound pipeline) found.
 pub fn sub_of(call: &Call) -> Sub {
     match call {
+        Call::Run { spec, rest, .. } if spec.name == "quiet" => Sub::Quiet(rest.clone()),
         Call::Run { spec, .. } => by_name(spec.name),
         Call::Unknown(word) => Sub::Unknown(word.clone()),
         Call::Refused(_) => Sub::NotAdmin,
@@ -112,6 +124,7 @@ pub async fn handle(ctx: &BotContext, sub: Sub) -> Result<Option<String>> {
         Sub::System => collect_and_format(ctx, reports::system_report).await,
         Sub::Ups => collect_and_format(ctx, reports::ups_report).await,
         Sub::Alerts => cmd_alerts(ctx).await,
+        Sub::Quiet(rest) => cmd_quiet(ctx, &rest, chrono::Utc::now()).await,
         Sub::Help => Ok(Some(help_text())),
         Sub::Unknown(unknown) => Ok(Some(format!(
             "🤔 I don't know '{}'.\n💡 Try !health help",
@@ -192,6 +205,98 @@ async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
     if mutes.is_none() {
         answer.push_str("\n⚠️ Could not read the 🔕 mutes just now.");
     }
+    Ok(Some(answer))
+}
+
+const QUIET_USAGE: &str = "🔧 !health quiet <group|all> <duration> [reason] holds the new alerts of a group while you work (a group: switch/<switch>, ap/<access point>, ap, wan, router; a duration: 30m, 2h, at most 7d). !health quiet off ends it.";
+
+/// `!health quiet <group|all> <duration> [reason]`, `!health quiet off`, or `!health quiet`
+/// (what holds now). Plan 6.6.
+async fn cmd_quiet(
+    ctx: &BotContext,
+    rest: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>> {
+    use crate::{alerts, state::Quiet};
+    let running = ctx
+        .state
+        .read(|s| s.quiets.iter().find(|q| q.ended.is_none()).cloned());
+    let local = |at| ctx.zone.local(at).format("%a %d %b %H:%M").to_string();
+    let mut words = rest.split_whitespace();
+    let Some(scope) = words.next() else {
+        return Ok(Some(match running {
+            Some(q) => format!(
+                "🔧 Quiet until {} for {}: {} held so far.",
+                local(q.until),
+                q.scope,
+                q.held.len()
+            ),
+            None => QUIET_USAGE.to_owned(),
+        }));
+    };
+    if scope == "off" {
+        let Some(quiet) = running else {
+            return Ok(Some("🔧 No quiet is running.".to_owned()));
+        };
+        ctx.state
+            .change(|s| {
+                if let Some(q) = s.quiets.iter_mut().find(|q| q.id == quiet.id) {
+                    q.until = now;
+                }
+            })
+            .await
+            .map_err(|not_saved| not_saved.error)?;
+        return Ok(Some(
+            "🔧 Quiet ends: the alerts it held that are still active are raised at the next check."
+                .to_owned(),
+        ));
+    }
+    if let Some(q) = running {
+        return Ok(Some(format!(
+            "🔧 A quiet is running already (until {} for {}). End it with !health quiet off first.",
+            local(q.until),
+            q.scope
+        )));
+    }
+    let lasts = words
+        .next()
+        .and_then(crate::prometheus::duration_secs)
+        .map(chrono::Duration::seconds)
+        .filter(|d| *d >= chrono::Duration::minutes(1) && *d <= alerts::QUIET_AT_MOST);
+    let Some(lasts) = lasts else {
+        return Ok(Some(QUIET_USAGE.to_owned()));
+    };
+    let reason = words.collect::<Vec<_>>().join(" ");
+    let quiet = Quiet {
+        id: format!("{}{}", alerts::QUIET, now.timestamp_millis()),
+        room: ctx.alert_room_id.clone(),
+        event: None,
+        scope: scope.trim_end_matches('/').to_owned(),
+        reason: (!reason.is_empty()).then_some(reason),
+        started: now,
+        until: now + lasts,
+        ended: None,
+        held: Vec::new(),
+    };
+    let answer = format!(
+        "🔧 Quiet until {} for {}: {}, and raised at its end if still active.{} !health quiet off ends it.",
+        local(quiet.until),
+        quiet.scope,
+        match quiet.scope.as_str() {
+            "all" => "every new alert is held",
+            _ => "its new alerts are held",
+        },
+        match quiet.scope.as_str() {
+            "all" => "",
+            _ => " Alerts of other groups are not held.",
+        }
+    );
+    let id = quiet.id.clone();
+    ctx.state
+        .change(|s| s.quiets.push(quiet))
+        .await
+        .map_err(|not_saved| not_saved.error)?;
+    alerts::show_quiet(ctx, &id).await;
     Ok(Some(answer))
 }
 
@@ -280,6 +385,14 @@ mod tests {
             ("!health system", Some(Sub::System)),
             ("!health ups", Some(Sub::Ups)),
             ("!health alerts", Some(Sub::Alerts)),
+            ("!health quiet", Some(Sub::Quiet(String::new()))),
+            (
+                "!health quiet switch/sw-example 2h firmware update",
+                Some(Sub::Quiet(
+                    "switch/sw-example 2h firmware update".to_owned(),
+                )),
+            ),
+            ("!health quiet off", Some(Sub::Quiet("off".to_owned()))),
             ("!health help", Some(Sub::Help)),
             ("!health ?", Some(Sub::Help)),
             ("!health   disks  sdb", Some(Sub::Disks)),
@@ -317,6 +430,7 @@ mod tests {
             "!health docker",
             "!health system",
             "!health ups",
+            "!health quiet all 1h",
         ] {
             assert_eq!(anyone(body), Some(Sub::NotAdmin), "{body}");
         }
@@ -344,7 +458,8 @@ mod tests {
              🐳 !health docker: containers\n\
              🖥️ !health system: CPU, RAM, uptime\n\
              🔋 !health ups: UPS battery\n\
-             🔕 !health alerts: muted alerts"
+             🔕 !health alerts: muted alerts\n\
+             🔧 !health quiet: hold new alerts while you work: quiet <group|all> <duration> [reason], quiet off"
         );
     }
 
@@ -353,6 +468,7 @@ mod tests {
         let help = help_text();
         for sub in [
             "full", "disks", "parity", "cache", "backups", "docker", "system", "ups", "alerts",
+            "quiet",
         ] {
             assert!(help.contains(&format!("!health {sub}")), "missing {sub}");
         }

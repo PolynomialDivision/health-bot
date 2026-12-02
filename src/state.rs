@@ -64,6 +64,41 @@ pub struct State {
     /// An image before this one reads the file and leaves the field out when it writes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alert_messages: Vec<AlertMessage>,
+
+    /// Maintenance windows (`!health quiet`): the running one, and ended ones for a week (their
+    /// message may still be edited). The image before ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiets: Vec<Quiet>,
+}
+
+/// A maintenance window: new alerts of `scope` are held on its message instead of raised, and
+/// raised as usual at its end if still active.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Quiet {
+    /// Its message's name as a live message (`quiet:<when it began>`).
+    pub id: String,
+    pub room: OwnedRoomId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<OwnedEventId>,
+    /// `all`, or a group prefix (`switch/sw-example`, `ap`).
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub started: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    /// When it ended (its time ran out, or `!health quiet off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<DateTime<Utc>>,
+    /// The alerts it held, each `resolved` once gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<AlertLine>,
+}
+
+impl Quiet {
+    /// Whether it holds an alert of `group` (none: a host issue, or no group annotation).
+    pub fn holds(&self, group: Option<&str>) -> bool {
+        self.scope == "all" || group.is_some_and(|g| crate::alerts::covers(&self.scope, g))
+    }
 }
 
 /// One message in the alert room with the alerts one round raised.
