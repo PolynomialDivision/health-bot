@@ -1879,3 +1879,83 @@ async fn with_mute_until_resolved_a_mute_holds_up_to_a_week() {
         )]
     );
 }
+
+// ── Rollback ────────────────────────────────────────────────────────────────────
+
+/// A state file this image wrote (annotations, a joined line, a repeat, a quiet, the
+/// Watchdog) is read by the image before (808b7fd: its `State`, `AlertMessage` and `AlertLine`,
+/// copied) with its alert messages as they are.
+#[tokio::test]
+async fn the_image_before_reads_the_state_file_this_one_writes() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LineBefore {
+        code: String,
+        level: crate::providers::unraid::types::IssueLevel,
+        server: String,
+        message: String,
+        #[serde(default)]
+        resolved: Option<chrono::DateTime<Utc>>,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct MessageBefore {
+        id: String,
+        room: String,
+        #[serde(default)]
+        event: Option<String>,
+        raised: chrono::DateTime<Utc>,
+        lines: Vec<LineBefore>,
+        #[serde(default)]
+        buttons: Option<mxbot_common::reaction::Buttons>,
+        #[serde(default)]
+        repeated: Vec<(String, String)>,
+    }
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct StateBefore {
+        #[serde(default)]
+        last_alert_sent: std::collections::HashMap<String, chrono::DateTime<Utc>>,
+        #[serde(default)]
+        prometheus_failures: u32,
+        #[serde(default)]
+        alert_messages: Vec<MessageBefore>,
+    }
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    let switch_down = grouped(
+        "SwitchDown",
+        "sw-example",
+        "does not answer pings",
+        "switch/sw-example",
+        "",
+    );
+    prometheus.firing_raw(vec![switch_down.clone(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let ap_down = grouped(
+        "ApDown",
+        "ap-example",
+        "is down",
+        "ap/ap-example",
+        "switch/sw-example",
+    );
+    prometheus.firing_raw(vec![switch_down, ap_down, fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    command(&polls, quiet("wan 1h")).await;
+    bench.poll(&mut polls, LATER).await;
+    let raw = std::fs::read_to_string(bench.store.join("state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert!(saved["alert_messages"][0]["lines"][1]["detail"].is_object());
+    assert!(saved["alert_messages"][0]["repeated_detail"].is_object());
+    assert!(saved["quiets"].is_array() && saved["watchdog_seen"].is_string());
+    let before: StateBefore = serde_json::from_str(&raw).unwrap();
+    assert_eq!(before.alert_messages.len(), 1);
+    assert_eq!(before.alert_messages[0].lines.len(), 2);
+    assert_eq!(before.alert_messages[0].repeated.len(), 2);
+    assert_eq!(before.last_alert_sent.len(), 2);
+}
