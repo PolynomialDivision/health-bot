@@ -1,0 +1,48 @@
+{
+  "last_alert_sent": {
+    "array_degraded": "2026-11-30T08:00:00Z",
+    "prometheus:SwitchDown:instance=192.0.2.10,job=switches_icmp,switch=sw-example": "2026-11-30T08:00:00Z"
+  },
+  "resolved_since": {},
+  "parity_action": null,
+  "last_daily_report": "2026-12-01",
+  "last_weekly_report": 49,
+  "prometheus_failures": 0,
+  "parity_syncing": false,
+  "backups_ok": [],
+  "backups_initialized": true,
+  "alert_messages": [
+    {
+      "id": "alert:1764489600000",
+      "room": "!health:example.org",
+      "event": "$old-1",
+      "raised": "2026-11-30T08:00:00Z",
+      "lines": [
+        {
+          "code": "array_degraded",
+          "level": "critical",
+          "server": "NAS",
+          "message": "Array degraded"
+        },
+        {
+          "code": "prometheus:SwitchDown:instance=192.0.2.10,job=switches_icmp,switch=sw-example",
+          "level": "critical",
+          "server": "NAS",
+          "message": "sw-example does not answer: sw-example (192.0.2.10) has not answered a ping for 3 minutes."
+        }
+      ],
+      "buttons": [
+        [
+          "🔕",
+          "$old-2"
+        ]
+      ],
+      "repeated": [
+        [
+          "array_degraded",
+          "🔴 **NAS**: Array degraded"
+        ]
+      ]
+    }
+  ]
+}

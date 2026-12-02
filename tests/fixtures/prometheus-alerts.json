@@ -1,0 +1,86 @@
+{
+  "status": "success",
+  "data": {
+    "alerts": [
+      {
+        "labels": {"alertname": "ApUplinkDowngraded", "severity": "warning", "ap_name": "ap-example", "ap_mac": "00:00:5e:00:53:01"},
+        "annotations": {
+          "summary": "uplink at 100 Mbit/s instead of 1 Gbit/s",
+          "description": "Every client of this access point shares that link. Connected to sw-example port 7.",
+          "subject": "ap-example",
+          "suspected_cause": "a cable or plug with a broken wire pair; the switch port negotiated down after a re-plug",
+          "action": "re-seat or swap the patch cable, then check that the link is back at 1 Gbit/s",
+          "dashboard": "/d/house-wifi/wi-fi?var-ap=ap-example",
+          "dashboard_title": "Wi-Fi: this access point",
+          "group": "ap/ap-example",
+          "parent": "switch/sw-example",
+          "kind": "state",
+          "settle": "30m"
+        },
+        "state": "firing",
+        "activeAt": "2026-12-01T13:32:10.123456789Z",
+        "value": "1e+02"
+      },
+      {
+        "labels": {"alertname": "SwitchPortInErrors", "severity": "warning", "instance": "192.0.2.10", "job": "switches_snmp", "switch": "sw-example", "ifIndex": "7", "ifName": "GigabitEthernet1/0/7", "ifAlias": "uplink *ap* [7]", "ifDescr": ""},
+        "annotations": {
+          "summary": "sw-example port GigabitEthernet1/0/7 receives damaged frames",
+          "description": "Port GigabitEthernet1/0/7 of sw-example received 120 damaged frames in the last hour.",
+          "subject": "sw-example port GigabitEthernet1/0/7",
+          "suspected_cause": "the cable or a connector",
+          "action": "Look at the port's error types on its dashboard",
+          "dashboard": "/d/house-switches/switches?var-switch=sw-example&var-port=GigabitEthernet1%2F0%2F7",
+          "group": "switch/sw-example",
+          "parent": "",
+          "kind": "state",
+          "settle": "30m"
+        },
+        "state": "firing",
+        "activeAt": "2026-12-01T12:00:00Z",
+        "value": "1.2e+02"
+      },
+      {
+        "labels": {"alertname": "SwitchRestarted", "severity": "warning", "switch": "sw-example", "instance": "192.0.2.10", "job": "switches_snmp"},
+        "annotations": {"summary": "sw-example has restarted", "description": "sw-example has been up for 3m only.", "subject": "sw-example", "group": "switch/sw-example", "kind": "event", "settle": "15m"},
+        "state": "firing",
+        "activeAt": "2026-12-01T13:40:00Z",
+        "value": "180"
+      },
+      {
+        "labels": {"alertname": "ServiceDown", "severity": "critical", "service": "wiki", "instance": "https://wiki.example.org/"},
+        "annotations": {"summary": "wiki does not answer", "description": "for 5 minutes"},
+        "state": "firing",
+        "activeAt": "2026-12-01T13:00:00Z",
+        "value": "0e+00"
+      },
+      {
+        "labels": {"alertname": "BackupStale", "severity": "critical"},
+        "annotations": {"summary": "pending, not yet"},
+        "state": "pending",
+        "activeAt": "2026-12-01T13:59:00Z",
+        "value": "1e+00"
+      },
+      {
+        "labels": {"alertname": "Watchdog", "severity": "info"},
+        "annotations": {"summary": "Prometheus evaluates its rules", "subject": "Prometheus", "group": "monitoring/prometheus", "kind": "state", "settle": "5m"},
+        "state": "firing",
+        "activeAt": "2026-12-01T08:00:00Z",
+        "value": "1e+00"
+      },
+      {
+        "labels": {"alertname": "ApDown", "severity": "critical", "site_name": "default"},
+        "annotations": {"summary": "1 access point is down", "description": "UniFi has counted 1 disconnected access point(s) for 5 minutes on default; see Devices in UniFi.", "subject": "Wi-Fi default", "group": "ap"},
+        "state": "firing",
+        "activeAt": "2026-12-01T13:10:00Z",
+        "value": "1e+00"
+      },
+      {
+        "labels": {"alertname": "NoSummary", "severity": "unexpected", "zone": ""},
+        "annotations": {},
+        "state": "firing",
+        "activeAt": "2026-12-01T13:10:00Z",
+        "value": "1e+00"
+      }
+    ]
+  }
+}

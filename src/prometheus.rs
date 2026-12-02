@@ -163,6 +163,58 @@ mod tests {
         );
     }
 
+    /// What the bot's state is keyed by: an alert's code, its level and its message, pinned on a
+    /// fixture before the bot read anything but `summary` and `description`. Annotations
+    /// (`subject`, `group`, `dashboard`, …), `activeAt` and `value` must never change a code:
+    /// a changed code is a new alert, and the old one "resolves".
+    #[test]
+    fn the_identity_of_an_alert_stays_byte_for_byte() {
+        let json: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/prometheus-alerts.json")).unwrap();
+        let got: Vec<(String, IssueLevel, String)> = issues_from_alerts(&json)
+            .into_iter()
+            .map(|issue| (issue.code, issue.level, issue.message))
+            .collect();
+        let want = [
+            (
+                "prometheus:ApDown:site_name=default",
+                IssueLevel::Critical,
+                "1 access point is down: UniFi has counted 1 disconnected access point(s) for 5 minutes on default; see Devices in UniFi.",
+            ),
+            (
+                "prometheus:ApUplinkDowngraded:ap_mac=00:00:5e:00:53:01,ap_name=ap-example",
+                IssueLevel::Warning,
+                "uplink at 100 Mbit/s instead of 1 Gbit/s: Every client of this access point shares that link. Connected to sw-example port 7.",
+            ),
+            ("prometheus:NoSummary:zone=", IssueLevel::Warning, "NoSummary"),
+            (
+                "prometheus:ServiceDown:instance=https://wiki.example.org/,service=wiki",
+                IssueLevel::Critical,
+                "wiki does not answer: for 5 minutes",
+            ),
+            (
+                "prometheus:SwitchPortInErrors:ifAlias=uplink *ap* [7],ifDescr=,ifIndex=7,ifName=GigabitEthernet1/0/7,instance=192.0.2.10,job=switches_snmp,switch=sw-example",
+                IssueLevel::Warning,
+                "sw-example port GigabitEthernet1/0/7 receives damaged frames: Port GigabitEthernet1/0/7 of sw-example received 120 damaged frames in the last hour.",
+            ),
+            (
+                "prometheus:SwitchRestarted:instance=192.0.2.10,job=switches_snmp,switch=sw-example",
+                IssueLevel::Warning,
+                "sw-example has restarted: sw-example has been up for 3m only.",
+            ),
+            (
+                "prometheus:Watchdog:",
+                IssueLevel::Warning,
+                "Prometheus evaluates its rules",
+            ),
+        ];
+        let want: Vec<(String, IssueLevel, String)> = want
+            .into_iter()
+            .map(|(code, level, message)| (code.to_owned(), level, message.to_owned()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn two_alerts_of_one_rule_stay_two() {
         let json: Value = serde_json::from_str(

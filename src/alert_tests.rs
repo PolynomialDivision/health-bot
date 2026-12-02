@@ -719,6 +719,66 @@ async fn the_image_before_reads_the_state_file_with_alert_messages() {
     assert!(before.backups_initialized);
 }
 
+/// A state file as the image of `tracked-messages` (808b7fd) writes it: an alert message out,
+/// with its 🔕 button, a repeat in its thread, a host issue and a Prometheus alert on it.
+const STATE_BEFORE: &str = include_str!("../tests/fixtures/state-tracked-messages.json");
+
+/// The fixture is that image's format: read and written again, nothing changes.
+#[test]
+fn the_state_fixture_is_the_format_of_the_image_before() {
+    let state: crate::state::State = serde_json::from_str(STATE_BEFORE).unwrap();
+    let written = serde_json::to_value(&state).unwrap();
+    let fixture: Value = serde_json::from_str(STATE_BEFORE).unwrap();
+    assert_eq!(written, fixture);
+}
+
+/// A message the image before posted is repeated, edited and resolved by this one, its lines
+/// reading as they did.
+#[tokio::test]
+async fn a_message_of_the_image_before_is_repeated_and_resolved_as_it_reads() {
+    let (bench, issues, _) = alert_bench().await;
+    std::fs::write(bench.store.join("state.json"), STATE_BEFORE).unwrap();
+    let mut polls = bench.start_with(issues.clone()).await;
+    // the host issue still there, its cooldown over: a repeat in the old message's thread;
+    // the Prometheus alert is gone (no Prometheus configured): nothing yet
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 0).await,
+        [in_thread(
+            "$old-1",
+            &format!("🔁 **Still active**\n{DEGRADED}")
+        )]
+    );
+    // gone for the grace: the old message edited as the image before edited it
+    lasted(&polls, Duration::minutes(180), Duration::minutes(91)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 1).await,
+        [edit(
+            "$old-1",
+            &format!(
+                "{DEGRADED}\n✅ **NAS**: sw-example does not answer: sw-example (192.0.2.10) has not answered a ping for 3 minutes. (resolved after 1h 29m)"
+            )
+        )]
+    );
+    // the host issue gone too: the last line resolved, the old button taken back
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    gone(&polls, Duration::minutes(120)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            edit(
+                "$old-1",
+                "✅ **NAS**: Array degraded (resolved after 2h 0m)\n✅ **NAS**: sw-example does not answer: sw-example (192.0.2.10) has not answered a ping for 3 minutes. (resolved after 1h 29m)"
+            ),
+            taken_back("$old-2")
+        ]
+    );
+}
+
 // ── What `!health alerts` answers ───────────────────────────────────────────────
 
 /// The answer to `!health alerts` now.
