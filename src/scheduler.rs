@@ -219,7 +219,7 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
     let grafana = ctx.config.links.grafana_url.as_deref();
     match prometheus::firing(&prom.url, timeout, grafana).await {
         Ok(mut firing) => {
-            let now = Utc::now();
+            let now = ctx.clock.now();
             let (watchdog, started) = prometheus::take_watchdog(&mut firing, now);
             let last_seen = ctx
                 .state

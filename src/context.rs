@@ -1,5 +1,7 @@
 use mxbot_common::matrix_sdk;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
 
 use matrix_sdk::{ruma::OwnedRoomId, Client};
 
@@ -22,4 +24,34 @@ pub struct BotContext {
     pub alerts: Option<Live<AlertMessages>>,
     /// Registered monitoring providers (Phase 1: one Unraid provider).
     pub providers: Arc<Vec<Box<dyn Provider>>>,
+    /// What time it is for the alerts (the system's; a test's own in a replay).
+    pub clock: Clock,
+}
+
+/// The time the alerts are handled at: the system's, or one a test sets (a replay of a recorded
+/// day, minute by minute).
+#[derive(Clone, Default)]
+pub struct Clock(Option<Arc<Mutex<DateTime<Utc>>>>);
+
+impl Clock {
+    pub fn now(&self) -> DateTime<Utc> {
+        match &self.0 {
+            Some(at) => *at.lock().unwrap_or_else(|e| e.into_inner()),
+            None => Utc::now(),
+        }
+    }
+
+    /// A clock that stands at `at` until it is set.
+    #[cfg(test)]
+    pub fn manual(at: DateTime<Utc>) -> Self {
+        Self(Some(Arc::new(Mutex::new(at))))
+    }
+
+    /// Sets a [`Clock::manual`] to `at` (the system's clock is not set).
+    #[cfg(test)]
+    pub fn set(&self, at: DateTime<Utc>) {
+        if let Some(now) = &self.0 {
+            *now.lock().unwrap() = at;
+        }
+    }
 }

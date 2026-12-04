@@ -777,7 +777,7 @@ fn parse_ups(raw: &str) -> Option<UpsInfo> {
 
 // ── Health score and issue detection ─────────────────────────────────────────
 
-fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthIssue>) {
+pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthIssue>) {
     let mut issues = Vec::new();
     let mut deductions: i32 = 0;
 

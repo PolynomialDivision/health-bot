@@ -241,19 +241,20 @@ impl AlertLine {
 }
 
 impl State {
-    /// Returns true if the cooldown window has elapsed for this alert code.
-    pub fn should_send_alert(&self, code: &str, cooldown_secs: u64) -> bool {
+    /// Returns true if the cooldown window has elapsed at `now` for this alert code.
+    pub fn should_send_alert(&self, code: &str, cooldown_secs: u64, now: DateTime<Utc>) -> bool {
         match self.last_alert_sent.get(code) {
             None => true,
             Some(last) => {
-                let elapsed = Utc::now().signed_duration_since(*last).num_seconds();
+                let elapsed = now.signed_duration_since(*last).num_seconds();
                 elapsed >= cooldown_secs as i64
             }
         }
     }
 
-    pub fn record_alert(&mut self, code: &str) {
-        self.last_alert_sent.insert(code.to_owned(), Utc::now());
+    /// The alert of `code` was sent at `now`.
+    pub fn record_alert(&mut self, code: &str, now: DateTime<Utc>) {
+        self.last_alert_sent.insert(code.to_owned(), now);
     }
 
     /// Forget the cooldown of issues that are gone, so one that comes back later is reported
@@ -318,8 +319,8 @@ mod tests {
     #[test]
     fn cooldowns_of_unseen_codes_are_kept() {
         let mut state = State::default();
-        state.record_alert("disk:sda");
-        state.record_alert("prometheus:ServiceDown:service=wiki");
+        state.record_alert("disk:sda", Utc::now());
+        state.record_alert("prometheus:ServiceDown:service=wiki", Utc::now());
         // Prometheus did not answer: its codes stay, the host's resolved one goes
         let prom = |c: &str| c.starts_with("prometheus:");
         state.clear_resolved_alerts(&[], &prom, later(0));
@@ -340,8 +341,8 @@ mod tests {
         let code = "container_not_running:flappy".to_owned();
         let none = |_: &str| false;
         let mut state = State::default();
-        assert!(state.should_send_alert(&code, 86400));
-        state.record_alert(&code);
+        assert!(state.should_send_alert(&code, 86400, Utc::now()));
+        state.record_alert(&code, Utc::now());
         for minute in 1..=20 {
             let active = if minute % 2 == 0 {
                 vec![code.clone()]
@@ -349,44 +350,47 @@ mod tests {
                 vec![]
             };
             state.clear_resolved_alerts(&active, &none, later(minute));
-            assert!(!state.should_send_alert(&code, 86400), "resent at {minute}");
+            assert!(
+                !state.should_send_alert(&code, 86400, Utc::now()),
+                "resent at {minute}"
+            );
         }
         // Gone for good: forgotten after the grace, so a new failure is news again.
         state.clear_resolved_alerts(&[], &none, later(21));
         state.clear_resolved_alerts(&[], &none, later(21 + RESOLVE_GRACE_MINUTES - 1));
-        assert!(!state.should_send_alert(&code, 86400));
+        assert!(!state.should_send_alert(&code, 86400, Utc::now()));
         state.clear_resolved_alerts(&[], &none, later(21 + RESOLVE_GRACE_MINUTES));
-        assert!(state.should_send_alert(&code, 86400));
+        assert!(state.should_send_alert(&code, 86400, Utc::now()));
     }
 
     #[test]
     fn alert_cooldown_suppresses_repeats_until_it_expires() {
         let mut state = State::default();
-        assert!(state.should_send_alert("disk_temp_warn:sda", 3600));
-        state.record_alert("disk_temp_warn:sda");
-        assert!(!state.should_send_alert("disk_temp_warn:sda", 3600));
-        assert!(state.should_send_alert("disk_temp_warn:sda", 0));
+        assert!(state.should_send_alert("disk_temp_warn:sda", 3600, Utc::now()));
+        state.record_alert("disk_temp_warn:sda", Utc::now());
+        assert!(!state.should_send_alert("disk_temp_warn:sda", 3600, Utc::now()));
+        assert!(state.should_send_alert("disk_temp_warn:sda", 0, Utc::now()));
 
         state
             .last_alert_sent
             .insert("old".into(), Utc::now() - chrono::Duration::hours(2));
-        assert!(state.should_send_alert("old", 3600));
+        assert!(state.should_send_alert("old", 3600, Utc::now()));
     }
 
     #[test]
     fn resolved_alerts_are_forgotten() {
         let mut state = State::default();
-        state.record_alert("a");
-        state.record_alert("b");
+        state.record_alert("a", Utc::now());
+        state.record_alert("b", Utc::now());
         state.clear_resolved_alerts(&["b".to_owned()], &|_: &str| false, later(0));
-        assert!(!state.should_send_alert("a", 3600));
+        assert!(!state.should_send_alert("a", 3600, Utc::now()));
         state.clear_resolved_alerts(
             &["b".to_owned()],
             &|_: &str| false,
             later(RESOLVE_GRACE_MINUTES),
         );
-        assert!(state.should_send_alert("a", 3600));
-        assert!(!state.should_send_alert("b", 3600));
+        assert!(state.should_send_alert("a", 3600, Utc::now()));
+        assert!(!state.should_send_alert("b", 3600, Utc::now()));
     }
 
     #[tokio::test]
@@ -399,7 +403,10 @@ mod tests {
         let state: JsonFile<State> = JsonFile::open(&path, IfDamaged::Quarantine).await.unwrap();
         assert!(state.read(|s| s.last_alert_sent.is_empty()));
 
-        state.change(|s| s.record_alert("x")).await.unwrap();
+        state
+            .change(|s| s.record_alert("x", Utc::now()))
+            .await
+            .unwrap();
         let reopened: JsonFile<State> = JsonFile::open(&path, IfDamaged::Quarantine).await.unwrap();
         assert!(reopened.read(|s| s.last_alert_sent.contains_key("x")));
         std::fs::remove_dir_all(&dir).ok();

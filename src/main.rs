@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
         bot: bot.clone(),
         alerts: alert_messages.clone(),
         providers,
+        clock: Default::default(),
     };
     // what had to wait for the homeserver (also from before a restart): when it is back
     if let Some(live) = alert_messages {
@@ -155,5 +156,7 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
 mod alert_tests;
 #[cfg(test)]
 mod inbound_tests;
+#[cfg(test)]
+mod replay_tests;
 #[cfg(test)]
 mod scheduler_tests;

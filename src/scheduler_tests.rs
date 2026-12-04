@@ -135,6 +135,16 @@ impl Bench {
         provider: impl Provider + 'static,
         edit: impl FnOnce(String) -> String,
     ) -> Polls {
+        self.start_clocked(provider, edit, Default::default()).await
+    }
+
+    /// [`Bench::start_configured`] with the alerts handled at the time of `clock`.
+    pub(crate) async fn start_clocked(
+        &self,
+        provider: impl Provider + 'static,
+        edit: impl FnOnce(String) -> String,
+        clock: crate::context::Clock,
+    ) -> Polls {
         let config = edit(
             include_str!("../config.example.toml")
                 .replace("weekly_summary_day = 0", "weekly_summary_day = 1"),
@@ -172,6 +182,7 @@ impl Bench {
             bot: self.bot.clone(),
             alerts,
             providers: Arc::new(vec![Box::new(provider) as Box<dyn Provider>]),
+            clock,
         };
         Polls::new(ctx)
     }

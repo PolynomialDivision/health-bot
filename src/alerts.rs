@@ -83,7 +83,7 @@ pub async fn process_alerts(
 
     // Clear state entries for issues that have resolved
     // Also when nothing is sent: what is gone since when survives a restart.
-    let now = chrono::Utc::now();
+    let now = ctx.clock.now();
     let forgotten = match ctx
         .state
         .change(|state| state.clear_resolved_alerts(&active_codes, unknown, now))
@@ -112,7 +112,7 @@ pub async fn process_alerts(
         .chain(warnings)
         .filter(|issue| {
             ctx.state.read(|state| {
-                state.should_send_alert(&issue.code, cooldown)
+                state.should_send_alert(&issue.code, cooldown, now)
                     && !(event(&issue.code) && state.last_alert_sent.contains_key(&issue.code))
             })
         })
@@ -137,7 +137,6 @@ pub async fn process_alerts(
             raised: None,
             detail: details.get(&issue.code).cloned(),
         };
-        let now = Utc::now();
         let msg = format::message(into_text(entry(&line, now, ctx.zone)));
 
         let key = SendKey::fresh();
@@ -145,7 +144,7 @@ pub async fn process_alerts(
             warn!(code = %issue.code, "Failed to send alert: {e}");
         } else {
             ctx.state
-                .change(|state| state.record_alert(&issue.code))
+                .change(|state| state.record_alert(&issue.code, now))
                 .await
                 .ok();
         }
@@ -1017,7 +1016,7 @@ async fn on_one_message(
         join(ctx, live, message, &issues, details, server_name, now).await;
     }
     if !alone.is_empty() {
-        raise(ctx, live, &alone, details, server_name, &messages).await;
+        raise(ctx, live, &alone, details, server_name, &messages, now).await;
     }
     for (message, issues) in repeats {
         repeat(ctx, live, message, &issues, details, server_name, now).await;
@@ -1032,8 +1031,9 @@ async fn raise(
     details: &Details,
     server_name: &str,
     messages: &[AlertMessage],
+    raised: DateTime<Utc>,
 ) {
-    let raised = Utc::now();
+    let now = raised;
     let mut id = format!("alert:{}", raised.timestamp_millis());
     while messages.iter().any(|m| m.id == id) {
         id.push('+');
@@ -1069,7 +1069,7 @@ async fn raise(
         .state
         .change(|state| {
             for code in &codes {
-                state.record_alert(code);
+                state.record_alert(code, now);
             }
             state.alert_messages.push(message);
         })
@@ -1099,7 +1099,7 @@ async fn join(
         .state
         .change(|state| {
             for code in &codes {
-                state.record_alert(code);
+                state.record_alert(code, now);
             }
             if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
                 m.lines.extend(issues.iter().map(|issue| AlertLine {
@@ -1202,7 +1202,7 @@ async fn repeat(
         .state
         .change(|state| {
             for code in &codes {
-                state.record_alert(code);
+                state.record_alert(code, now);
             }
             if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
                 m.repeated = repeated;

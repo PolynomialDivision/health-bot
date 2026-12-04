@@ -26,10 +26,10 @@ const LATER: &str = "2026-12-01T10:00:00Z";
 
 /// [`Healthy`], with the issues the test sets.
 #[derive(Clone, Default)]
-struct Issues(Arc<Mutex<Vec<HealthIssue>>>);
+pub(crate) struct Issues(Arc<Mutex<Vec<HealthIssue>>>);
 
 impl Issues {
-    fn set(&self, issues: &[HealthIssue]) {
+    pub(crate) fn set(&self, issues: &[HealthIssue]) {
         *self.0.lock().unwrap() = issues.to_vec();
     }
 }
@@ -173,23 +173,28 @@ async fn switched_off_each_alert_is_a_message_of_its_own_repeated_anew_and_resol
 
 // ── The alert on one message ────────────────────────────────────────────────
 
-const ADMIN: &str = "@admin:example.org";
+pub(crate) const ADMIN: &str = "@admin:example.org";
 const ALICE: &str = "@alice:example.org";
 
 /// Others' reactions on the bot's messages as `/relations` answers them (the newest first):
 /// what the test puts there, as (target, sender, key, given that long ago).
 #[derive(Clone, Default)]
-struct Taps(Arc<Mutex<Vec<Tap>>>);
+pub(crate) struct Taps(Arc<Mutex<Vec<Tap>>>);
 
-/// (target, sender, key, given that long ago)
-type Tap = (String, String, String, Duration);
+/// (target, sender, key, when it was given)
+type Tap = (String, String, String, chrono::DateTime<Utc>);
 
 impl Taps {
     fn give(&self, target: &str, sender: &str, key: &str, ago: Duration) {
+        self.give_at(target, sender, key, Utc::now() - ago);
+    }
+
+    /// A reaction given at `at`.
+    pub(crate) fn give_at(&self, target: &str, sender: &str, key: &str, at: chrono::DateTime<Utc>) {
         self.0
             .lock()
             .unwrap()
-            .push((target.to_owned(), sender.to_owned(), key.to_owned(), ago));
+            .push((target.to_owned(), sender.to_owned(), key.to_owned(), at));
     }
 
     /// Every reaction taken back.
@@ -208,8 +213,8 @@ impl wiremock::Respond for Taps {
             .iter()
             .enumerate()
             .filter(|(_, (target, ..))| path.contains(&format!("/relations/{target}/")))
-            .map(|(n, (target, sender, key, ago))| {
-                let at = (Utc::now() - *ago).timestamp_millis();
+            .map(|(n, (target, sender, key, at))| {
+                let at = at.timestamp_millis();
                 let event = json!({
                     "type": "m.reaction", "event_id": format!("$tap-{n}"),
                     "room_id": crate::scheduler_tests::HOUSE, "sender": sender,
@@ -227,7 +232,7 @@ impl wiremock::Respond for Taps {
 
 /// The bot with its alerts on one message (the example config), the issues the test sets and
 /// the reactions others gave.
-async fn alert_bench() -> (Bench, Issues, Taps) {
+pub(crate) async fn alert_bench() -> (Bench, Issues, Taps) {
     let bench = Bench::new(&state_file("2026-12-01", 49)).await;
     let taps = Taps::default();
     Mock::given(path_regex(r"/relations/[^/]+/m\.annotation"))
@@ -273,10 +278,10 @@ async fn gone(polls: &Polls, after: Duration) {
 }
 
 /// (event type, relation, target, body) of a send.
-type What = (String, Option<String>, Option<String>, String);
+pub(crate) type What = (String, Option<String>, Option<String>, String);
 
 /// [`What`] of a send; the body of an edit is its new content's.
-fn what(sent: &Sent) -> What {
+pub(crate) fn what(sent: &Sent) -> What {
     let body = match sent.rel_type() {
         Some("m.replace") => sent.content["m.new_content"]["body"]
             .as_str()
@@ -2046,7 +2051,11 @@ async fn an_alert_of_another_kind_joins_its_parents_message() {
         sends(&bench, 0).await,
         [post(&format!("{PORT_LINE}, {at}")), button("$sent-1")]
     );
-    prometheus.firing_raw(vec![port_flapping(), switch_down(), fixture_alert("Watchdog")]);
+    prometheus.firing_raw(vec![
+        port_flapping(),
+        switch_down(),
+        fixture_alert("Watchdog"),
+    ]);
     bench.poll(&mut polls, LATER).await;
     assert_eq!(
         sends(&bench, 2).await,

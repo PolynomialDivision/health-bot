@@ -124,7 +124,7 @@ pub async fn handle(ctx: &BotContext, sub: Sub) -> Result<Option<String>> {
         Sub::System => collect_and_format(ctx, reports::system_report).await,
         Sub::Ups => collect_and_format(ctx, reports::ups_report).await,
         Sub::Alerts => cmd_alerts(ctx).await,
-        Sub::Quiet(rest) => cmd_quiet(ctx, &rest, chrono::Utc::now()).await,
+        Sub::Quiet(rest) => cmd_quiet(ctx, &rest, ctx.clock.now()).await,
         Sub::Help => Ok(Some(help_text())),
         Sub::Unknown(unknown) => Ok(Some(format!(
             "🤔 I don't know '{}'.\n💡 Try !health help",
@@ -170,7 +170,7 @@ async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
     if last_alert_sent.is_empty() {
         return Ok(Some("✅ No active alerts.".to_owned()));
     }
-    let now = chrono::Utc::now();
+    let now = ctx.clock.now();
     let mutes = tokio::time::timeout(MUTE_WAIT, crate::alerts::muted_until(ctx, now))
         .await
         .ok()
