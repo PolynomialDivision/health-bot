@@ -2579,6 +2579,32 @@ async fn this_image_reads_the_annotations_of_the_rules_before_e5() {
     assert!(bench.saved().get("held_info").is_none());
 }
 
+/// The evaluation's run E6: an acknowledged warning that turns critical is reported again.
+#[tokio::test]
+async fn an_acknowledged_warning_that_turns_critical_is_reported_again() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[memory(91)]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, [], "acknowledged");
+    let critical = HealthIssue {
+        level: IssueLevel::Critical,
+        ..memory(97)
+    };
+    issues.set(&[critical]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            "📈 **Worse than when acknowledged**\n🔴 **NAS**: Memory usage high: 97%"
+        )]
+    );
+}
+
 /// [`port_flapping`] of a port of `switch` (its group `switch/<switch>`).
 fn port_flapping_of(switch: &str) -> Value {
     let mut alert = port_flapping();
