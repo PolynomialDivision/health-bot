@@ -1959,3 +1959,173 @@ async fn the_image_before_reads_the_state_file_this_one_writes() {
     assert_eq!(before.alert_messages[0].repeated.len(), 2);
     assert_eq!(before.last_alert_sent.len(), 2);
 }
+
+// ── Run E6 of the evaluation 2026-12-04 ────────────────────────────────────────
+
+/// A firing alert as `/api/v1/alerts` has it, active since 13:45 (placeholder names).
+fn firing(labels: Value, annotations: Value) -> Value {
+    json!({"labels": labels, "annotations": annotations, "state": "firing",
+           "activeAt": "2026-12-01T13:45:00Z", "value": "1e+00"})
+}
+
+/// Port 1 of sw-a goes up and down (`kind: fault`, as the rules of run E5 have it).
+fn port_flapping() -> Value {
+    firing(
+        json!({"alertname": "SwitchPortFlapping", "severity": "warning", "switch": "sw-a",
+               "ifName": "1"}),
+        json!({"summary": "port 1 goes up and down", "subject": "sw-a port 1",
+               "group": "switch/sw-a", "parent": "switch/sw-core", "kind": "fault",
+               "settle": "1h"}),
+    )
+}
+
+/// sw-b, under sw-a, does not answer (`kind: outage`).
+fn switch_down() -> Value {
+    firing(
+        json!({"alertname": "SwitchDown", "severity": "critical", "switch": "sw-b"}),
+        json!({"summary": "does not answer pings", "subject": "sw-b", "group": "switch/sw-b",
+               "parent": "switch/sw-a", "kind": "outage", "settle": "5m"}),
+    )
+}
+
+/// The management of sw-b answers unreliably (`kind: data`, a warning).
+fn management_unreliable() -> Value {
+    firing(
+        json!({"alertname": "SwitchManagementUnreliable", "severity": "warning",
+               "switch": "sw-b"}),
+        json!({"summary": "its management answers unreliably", "subject": "sw-b",
+               "group": "switch/sw-b", "parent": "switch/sw-a", "kind": "data", "settle": "2h",
+               "blinds": "switch/sw-b"}),
+    )
+}
+
+/// The nightly backup failed (`group: backup`, `kind: fault`, critical).
+fn backup_failed() -> Value {
+    firing(
+        json!({"alertname": "BackupFailed", "severity": "critical", "job": "backup"}),
+        json!({"summary": "the nightly backup failed", "subject": "Backup", "group": "backup",
+               "kind": "fault", "settle": "1h"}),
+    )
+}
+
+/// The bot's own finding of a stale backup (its `[[backups]]` job).
+fn backup_stale() -> HealthIssue {
+    HealthIssue {
+        level: IssueLevel::Warning,
+        code: "backup_stale:House backup".to_owned(),
+        message: "Backup stale: House backup (40h ago)".to_owned(),
+        deduction: 10,
+    }
+}
+
+/// disk1 with `sectors` reallocated sectors.
+fn reallocated(sectors: u64) -> HealthIssue {
+    HealthIssue {
+        level: IssueLevel::Warning,
+        code: "disk_realloc:sdb".to_owned(),
+        message: format!("disk1 (sdb) has {sectors} reallocated sectors"),
+        deduction: 10,
+    }
+}
+
+const PORT_LINE: &str = "🟡 **sw-a port 1**: port 1 goes up and down";
+
+/// Today: an outage of sw-b joins the open message of sw-a's port flapping, its parent's
+/// group, although a port going up and down is no outage of sw-a.
+#[tokio::test]
+async fn an_alert_of_another_kind_joins_its_parents_message() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![port_flapping(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let at = since(&polls, "2026-12-01T13:45:00Z");
+    assert_eq!(
+        sends(&bench, 0).await,
+        [post(&format!("{PORT_LINE}, {at}")), button("$sent-1")]
+    );
+    prometheus.firing_raw(vec![port_flapping(), switch_down(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            edit(
+                "$sent-1",
+                &format!("{PORT_LINE}, {at}\n🔴 **sw-b**: does not answer pings, {at}")
+            ),
+            in_thread(
+                "$sent-1",
+                "➕ **Joined this alert**\n🔴 **sw-b**: does not answer pings"
+            ),
+        ]
+    );
+}
+
+/// Today: a `kind: data` warning (the monitoring sees a switch badly) is a message at once.
+#[tokio::test]
+async fn a_data_warning_is_a_message_at_once() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![management_unreliable(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let at = since(&polls, "2026-12-01T13:45:00Z");
+    assert_eq!(
+        sends(&bench, 0).await,
+        [
+            post(&format!(
+                "🟡 **sw-b**: its management answers unreliably, {at}"
+            )),
+            button("$sent-1")
+        ]
+    );
+}
+
+/// Today: the bot's own "Backup stale" is a message of its own beside the open message of the
+/// failed backup (it has no group).
+#[tokio::test]
+async fn the_bots_own_stale_backup_is_a_message_beside_the_failed_backup() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![backup_failed(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let at = since(&polls, "2026-12-01T13:45:00Z");
+    assert_eq!(
+        sends(&bench, 0).await,
+        [
+            post(&format!("🔴 **Backup**: the nightly backup failed, {at}")),
+            button("$sent-1")
+        ]
+    );
+    issues.set(&[backup_stale()]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [
+            post("🟡 **NAS**: Backup stale: House backup (40h ago)"),
+            button("$sent-3")
+        ]
+    );
+}
+
+/// Today: a 🔕 holds the repeats also when the sector count rises meanwhile.
+#[tokio::test]
+async fn a_mute_holds_also_when_the_sector_count_rises() {
+    let (bench, issues, taps) = alert_bench().await;
+    let mut polls = bench.start_with(issues.clone()).await;
+    issues.set(&[reallocated(1728)]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
+    issues.set(&[reallocated(1800)]);
+    bench.poll(&mut polls, LATER).await;
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, []);
+}
