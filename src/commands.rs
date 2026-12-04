@@ -159,44 +159,57 @@ where
     }
 }
 
-/// How long `!health alerts` waits for the server to say which alerts 🔕 mutes.
+/// How long `!health alerts` waits for the server to say which alerts 🔕 acknowledges.
 const MUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The alerts in their cooldown, and those an admin's 🔕 mutes (until when, in the bot's
+/// The alerts in their cooldown, and those an admin's 🔕 acknowledges (until when, in the bot's
 /// zone). When the server cannot say about 🔕 within [`MUTE_WAIT`], the answer says so in a
-/// line of its own and shows the cooldowns only.
+/// line of its own and shows what is known.
 async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
     let last_alert_sent = ctx.state.read(|state| state.last_alert_sent.clone());
-    if last_alert_sent.is_empty() {
-        return Ok(Some("✅ No active alerts.".to_owned()));
-    }
     let now = ctx.clock.now();
-    let mutes = tokio::time::timeout(MUTE_WAIT, crate::alerts::muted_until(ctx, now))
+    let read = tokio::time::timeout(MUTE_WAIT, crate::alerts::acknowledged_until(ctx, now))
         .await
         .ok()
         .flatten();
+    // what was known before asking, when the server could not say
+    let acknowledged = read.clone().unwrap_or_else(|| {
+        ctx.state.read(|state| {
+            state
+                .acknowledged
+                .iter()
+                .filter(|(_, ack)| ack.holds(now))
+                .map(|(code, ack)| (code.clone(), ack.at + crate::alerts::ACKNOWLEDGED_FOR))
+                .collect()
+        })
+    });
+    if last_alert_sent.is_empty() && acknowledged.is_empty() {
+        return Ok(Some("✅ No active alerts.".to_owned()));
+    }
+    let mut codes: Vec<&String> = last_alert_sent.keys().chain(acknowledged.keys()).collect();
+    codes.sort();
+    codes.dedup();
     let mut lines = vec!["🔕 **Muted alerts**".to_owned()];
-    for (code, last_sent) in &last_alert_sent {
-        let age_secs = now.signed_duration_since(*last_sent).num_seconds().max(0) as u64;
-        let cooldown = ctx.config.alerts.cooldown_secs;
-        let remaining = cooldown.saturating_sub(age_secs);
-        let muted = mutes.as_ref().and_then(|mutes| mutes.get(code));
-        if remaining > 0 || muted.is_some() {
+    for code in codes {
+        let remaining = last_alert_sent.get(code).map_or(0, |last_sent| {
+            let age_secs = now.signed_duration_since(*last_sent).num_seconds().max(0) as u64;
+            ctx.config.alerts.cooldown_secs.saturating_sub(age_secs)
+        });
+        let until = acknowledged.get(code);
+        if remaining > 0 || until.is_some() {
             // ISSUE #9 fix: show friendly label + short remaining time.
             // Raw codes like "container_not_running:plex-media-server" are
             // 40+ chars and meaningless to non-developers on mobile.
             let label = friendly_alert_label(code);
             lines.push(format!("• {label}"));
-            if remaining > 0 {
-                let mins = remaining / 60;
-                lines.push(format!("  ⏳ again in {mins} min"));
-            }
-            if let Some(until) = muted {
-                let until = ctx.zone.local(*until).format("%a %d %b %H:%M");
-                lines.push(match ctx.config.alerts.mute_until_resolved {
-                    true => format!("  🔕 muted until resolved, at most until {until}"),
-                    false => format!("  🔕 muted until {until}"),
-                });
+            match until {
+                Some(until) => {
+                    let until = ctx.zone.local(*until).format("%a %d %b %H:%M");
+                    lines.push(format!(
+                        "  🔕 acknowledged until {until}, sooner if it gets worse"
+                    ));
+                }
+                None => lines.push(format!("  ⏳ again in {} min", remaining / 60)),
             }
         }
     }
@@ -205,8 +218,8 @@ async fn cmd_alerts(ctx: &BotContext) -> Result<Option<String>> {
     } else {
         lines.join("\n")
     };
-    if mutes.is_none() {
-        answer.push_str("\n⚠️ Could not read the 🔕 mutes just now.");
+    if read.is_none() {
+        answer.push_str("\n⚠️ Could not read the 🔕 acknowledgements just now.");
     }
     Ok(Some(answer))
 }

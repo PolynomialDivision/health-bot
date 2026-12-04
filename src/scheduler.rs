@@ -186,7 +186,7 @@ impl Ledger for Reports<'_> {
 }
 
 /// What a round read from Prometheus.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PromRead {
     /// Its firing alerts as issues (the Watchdog taken out), and the bot's own about it.
     issues: Vec<HealthIssue>,
@@ -327,12 +327,15 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Moni
     };
 
     let prom = prometheus_issues(ctx).await;
-    let monitoring = ctx
-        .config
-        .prometheus
-        .as_ref()
-        .map(|_| Monitoring::of(ctx, &prom));
-    let (prom_issues, details, prom_seen) = (prom.issues, prom.details, prom.seen);
+    // after the round's alerts: what they hold as information is in it
+    let monitoring = |ctx: &BotContext, prom: &PromRead| {
+        ctx.config
+            .prometheus
+            .as_ref()
+            .map(|_| Monitoring::of(ctx, prom))
+    };
+    let (prom_issues, mut details, prom_seen) =
+        (prom.issues.clone(), prom.details.clone(), prom.seen);
     let mut round = Round::Done;
     if !prom.answered && ctx.config.prometheus.is_some() {
         round.problem("Prometheus alerts not read");
@@ -359,12 +362,12 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Moni
             let server = &ctx.config.unraid.name;
             alerts::process_alerts(ctx, &issues, &details, server, &host_unknown).await;
             round.problem(format!("snapshot collection failed: {e:#}"));
-            return (round, None, monitoring);
+            return (round, None, monitoring(ctx, &prom));
         }
     };
 
     let Some(unraid) = snap.data.as_unraid() else {
-        return (Round::Idle, None, monitoring);
+        return (Round::Idle, None, monitoring(ctx, &prom));
     };
 
     // Process alerts (dedup inside), the firing Prometheus alerts with them: one call, because
@@ -373,6 +376,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Moni
     // disks without SMART data (spun down: smartctl -n standby does not wake them).
     let mut issues = snap.issues.clone();
     issues.extend(prom_issues);
+    details.extend(alerts::host_details(&snap.issues));
     let docker_read = unraid.docker_read;
     let unread_disks: Vec<String> = unraid
         .disks
@@ -391,6 +395,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Moni
     notify_parity_events(ctx, unraid).await;
     notify_backup_events(ctx, unraid).await;
 
+    let monitoring = monitoring(ctx, &prom);
     (round, Some(snap), monitoring)
 }
 
@@ -414,18 +419,23 @@ fn blinded_codes(ctx: &BotContext, blinds: &[String]) -> std::collections::HashS
 }
 
 /// What the daily report says about the monitoring (plan 6.9): one line from the round's read
-/// of Prometheus, and its `info` alerts (never a message of their own).
+/// of Prometheus, its `info` alerts (never a message of their own), and its warnings about
+/// itself held as information (the evaluation's run E6, `alerts::hold_as_info`).
 pub(crate) struct Monitoring {
     line: String,
-    info: Vec<crate::state::Detail>,
+    /// (subject, text) of each.
+    info: Vec<(String, String)>,
 }
 
 impl Monitoring {
     fn of(ctx: &BotContext, read: &PromRead) -> Self {
+        let now = ctx.clock.now();
+        let held = ctx.state.read(|s| s.held_info.clone());
         let open = read
             .issues
             .iter()
             .filter(|i| i.code.starts_with("prometheus:") && i.level != IssueLevel::Info)
+            .filter(|i| !held.get(&i.code).is_some_and(|h| h.gone.is_none()))
             .count();
         let held = ctx.state.read(|s| {
             s.quiets
@@ -450,10 +460,23 @@ impl Monitoring {
                 line
             }
         };
-        Self {
-            line,
-            info: read.info.clone(),
-        }
+        let mut info: Vec<(String, String)> = read
+            .info
+            .iter()
+            .map(|info| {
+                (
+                    info.subject
+                        .clone()
+                        .unwrap_or_else(|| "Prometheus".to_owned()),
+                    info.summary.clone(),
+                )
+            })
+            .collect();
+        info.extend(
+            ctx.state
+                .read(|s| alerts::held_info_lines(s, now, ctx.zone)),
+        );
+        Self { line, info }
     }
 
     /// Its lines under the report.
@@ -461,15 +484,11 @@ impl Monitoring {
         let mut text = text
             .markup("\n\n📡 **Monitoring**: ")
             .push(self.line.clone());
-        for info in &self.info {
+        for (subject, info) in &self.info {
             text = text
                 .markup("\nℹ️ ")
-                .bold(
-                    info.subject
-                        .clone()
-                        .unwrap_or_else(|| "Prometheus".to_owned()),
-                )
-                .push(format!(": {}", info.summary));
+                .bold(subject.clone())
+                .push(format!(": {info}"));
         }
         text
     }
@@ -484,6 +503,7 @@ fn ssh_unavailable(error: &anyhow::Error) -> HealthIssue {
         code: SSH_UNAVAILABLE.to_owned(),
         message: format!("Cannot collect data via SSH ({error:#}). Monitoring unavailable."),
         deduction: 0,
+        value: None,
     }
 }
 
@@ -516,10 +536,30 @@ async fn send_daily(
         return Outcome::RetryIn(NEXT_POLL);
     };
     info!("Firing daily health report");
-    let report = Text::new().trusted_markup(reports::daily_report(unraid, &local));
+    // what an admin acknowledged is named in one line of its own, not as an issue
+    let now = ctx.clock.now();
+    let (acknowledged, line) = ctx.state.read(|state| {
+        let holding: Vec<String> = state
+            .acknowledged
+            .iter()
+            .filter(|(_, ack)| ack.holds(now))
+            .map(|(code, _)| code.clone())
+            .collect();
+        (holding, alerts::acknowledged_line(state, now))
+    });
+    let mut shown = unraid.clone();
+    shown
+        .issues
+        .retain(|issue| !acknowledged.contains(&issue.code));
+    let report = Text::new().trusted_markup(reports::daily_report(&shown, &local));
     let report = match monitoring {
         Some(monitoring) => monitoring.append_to(report),
         None => report,
+    };
+    let report = match (line, monitoring.is_some()) {
+        (Some(line), true) => report.markup("\n🔕 **Acknowledged**: ").push(line),
+        (Some(line), false) => report.markup("\n\n🔕 **Acknowledged**: ").push(line),
+        (None, _) => report,
     };
     // Recorded only once it is out: a failed send is tried again at the next poll, under the
     // slot's key (a stop before it was recorded sends no second report either).

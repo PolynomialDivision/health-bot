@@ -23,7 +23,7 @@ use crate::{
     context::Clock,
     providers::{
         unraid::{
-            collect::score,
+            collect::{score, switch_off},
             types::{HealthIssue, UnraidSnapshot},
         },
         Provider, ProviderSnapshot, SnapshotData,
@@ -86,6 +86,8 @@ impl Provider for Host {
             snapshot.disks.clear();
             snapshot.docker.clear();
         }
+        // as production's config names it (`[docker] disabled_stacks`, from house-infra)
+        switch_off(&mut snapshot.docker, &["office".to_owned()]);
         let (points, issues) = score(&snapshot, &Default::default());
         snapshot.health_score = points;
         snapshot.issues = issues.clone();
@@ -306,22 +308,41 @@ async fn played(sequence: &str, rules: &str, acknowledge: Option<Duration>) -> R
 #[tokio::test]
 async fn replay_the_network_day_with_the_old_rules() {
     let room = played("network_day", "old", None).await;
-    assert_eq!(room.messages.len(), 7, "{room:#?}");
-    assert_eq!((room.notes("➕"), room.notes("🔁")), (17, 1));
-    // 🔕 holds the repeats, not the alerts that come back
+    assert_eq!(room.messages.len(), 8, "{room:#?}");
+    assert_eq!((room.notes("➕"), room.notes("🔁")), (16, 1));
+    // the access point's restart (an event) no longer joins the ping losses (a state)
+    assert!(room.messages[4].1.starts_with("🟡 **ap-example**"));
+    // 🔕 acknowledges: what comes back within a week stays quiet; what joined a message after
+    // its 🔕 is not acknowledged by it (sw-b, sw-c, sw-d come back as messages once)
     let room = played("network_day", "old", Some(Duration::minutes(10))).await;
-    assert_eq!(room.messages.len(), 7, "{room:#?}");
-    assert_eq!((room.notes("➕"), room.notes("🔁")), (17, 0));
+    assert_eq!(room.messages.len(), 4, "{room:#?}");
+    assert_eq!((room.notes("➕"), room.notes("🔁")), (3, 0));
+    let report = &room.reports[0];
+    assert!(
+        report.ends_with("\n🔕 **Acknowledged**: disk1 (sdb) has 1728 reallocated sectors")
+            && !report.contains("🚨"),
+        "{report}"
+    );
 }
 
 /// The network day with the rules of run E5.
 #[tokio::test]
 async fn replay_the_network_day_with_the_new_rules() {
     let room = played("network_day", "new", None).await;
-    assert_eq!(room.messages.len(), 2, "{room:#?}");
-    assert_eq!((room.notes("➕"), room.notes("🔁")), (0, 3));
+    assert_eq!(room.messages.len(), 1, "{room:#?}");
+    assert_eq!((room.notes("➕"), room.notes("🔁")), (0, 1));
+    // the switches' management (kind data) is information in the report
+    let report = &room.reports[0];
+    for switch in ["sw-b", "sw-c", "sw-d", "sw-e"] {
+        assert!(
+            report.contains(&format!(
+                "\nℹ️ **{switch}**: its management answers unreliably"
+            )),
+            "{report}"
+        );
+    }
     let room = played("network_day", "new", Some(Duration::minutes(10))).await;
-    assert_eq!(room.messages.len(), 2, "{room:#?}");
+    assert_eq!(room.messages.len(), 1, "{room:#?}");
     assert_eq!((room.notes("➕"), room.notes("🔁")), (0, 0));
 }
 
@@ -340,14 +361,23 @@ async fn replay_the_internet_outage_with_the_new_rules() {
     assert_eq!(room.notes("➕"), 0);
 }
 
-/// The host's own findings as `score` makes them (the fixture's other tests set issues).
+/// The host's own findings as `score` makes them (the fixture's other tests set issues): the
+/// stack switched off on purpose is one only while the config does not name it.
 #[test]
-fn the_hosts_lasting_findings_are_the_disk_and_the_switched_off_stack() {
+fn the_hosts_lasting_finding_is_the_disk_once_the_stack_is_named_switched_off() {
     let at: DateTime<Utc> = "2026-12-03T00:00:00Z".parse().unwrap();
-    let (_, issues) = score(&host_snapshot(at), &Default::default());
-    let codes: Vec<&str> = issues
-        .iter()
-        .map(|i: &HealthIssue| i.code.as_str())
-        .collect();
-    assert_eq!(codes, ["disk_realloc:sdb", "container_exited:office"]);
+    let codes = |snapshot: &UnraidSnapshot| -> Vec<String> {
+        let (_, issues) = score(snapshot, &Default::default());
+        issues
+            .iter()
+            .map(|i: &HealthIssue| i.code.clone())
+            .collect()
+    };
+    let mut snapshot = host_snapshot(at);
+    assert_eq!(
+        codes(&snapshot),
+        ["disk_realloc:sdb", "container_exited:office"]
+    );
+    switch_off(&mut snapshot.docker, &["office".to_owned()]);
+    assert_eq!(codes(&snapshot), ["disk_realloc:sdb"]);
 }

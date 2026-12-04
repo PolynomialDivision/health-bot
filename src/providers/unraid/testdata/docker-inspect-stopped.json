@@ -69,8 +69,7 @@
               "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 1, "Error": "",
               "StartedAt": "2026-10-20T06:00:00Z", "FinishedAt": "2026-10-20T06:00:04Z"},
     "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
-    "Config": {"Image": "example/legacy:0.9", "Labels": {"house-infra.stack": "jobs",
-               "house-infra.health.ignore": "true"}}
+    "Config": {"Image": "example/legacy:0.9", "Labels": {"house-infra.stack": "legacy"}}
   },
   {
     "Id": "aaaa888888888888888888888888888888888888888888888888888888888888",
@@ -80,6 +79,6 @@
               "OOMKilled": false, "Dead": false, "Pid": 0, "ExitCode": 0, "Error": "",
               "StartedAt": "0001-01-01T00:00:00Z", "FinishedAt": "0001-01-01T00:00:00Z"},
     "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
-    "Config": {"Image": "example/sidecar:1", "Labels": {"house-infra.health.ignore": "true"}}
+    "Config": {"Image": "example/sidecar:1", "Labels": {"house-infra.stack": "legacy"}}
   }
 ]

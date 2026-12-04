@@ -1,7 +1,8 @@
 //! Alerts into the alert room. With `[alerts] one_message` (the default) an alert lives on one
 //! message: the alerts a round raises are one message ([`AlertMessage`], a live message of the
 //! bot's), each line edited to "resolved after …" once its issue is gone, repeats after the
-//! cooldown in the message's thread, and 🔕 from an admin on it mutes those repeats for a day.
+//! cooldown in the message's thread, and 🔕 from an admin on it acknowledges its alerts for 30
+//! days: no repeats and no new message when one comes back, until it gets worse.
 //! Switched off, each alert is a message of its own, repeated as a new one, and nothing is
 //! said when it is resolved.
 
@@ -25,7 +26,7 @@ use crate::{
     context::BotContext,
     format,
     providers::unraid::types::{HealthIssue, IssueLevel},
-    state::{AlertLine, AlertMessage, Detail, Quiet, State},
+    state::{Ack, AlertLine, AlertMessage, Detail, HeldInfo, Quiet, State, RESOLVE_GRACE_MINUTES},
 };
 
 /// The Prometheus alerts' annotations by code (host issues have none).
@@ -42,12 +43,18 @@ pub fn covers(prefix: &str, group: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with('/')))
 }
 
-/// The reaction that mutes an alert message's repeats, and the bot's button for it.
+/// The reaction that acknowledges an alert message's alerts, and the bot's button for it.
 pub const MUTE: &str = "🔕";
-/// How long a 🔕 mutes, from when it was given.
-pub const MUTED_FOR: chrono::Duration = chrono::Duration::hours(24);
-/// With `mute_until_resolved`: until the message is resolved, at most this long.
-pub const MUTED_AT_MOST: chrono::Duration = chrono::Duration::days(7);
+/// How long an admin's 🔕 acknowledges an alert from when it was given (evaluation of
+/// 2026-12-04, run E6): no repeats, and no new message when it comes back, unless it gets worse.
+pub const ACKNOWLEDGED_FOR: chrono::Duration = chrono::Duration::days(30);
+/// An acknowledged alert gone this long is forgotten: when it comes back, it is news. Longer
+/// than the gaps of the lasting conditions the evaluation saw over its week (a port that goes up
+/// and down 404 times in 7 days, the switches' management every 20 minutes).
+pub const ACKNOWLEDGED_GONE_AT_MOST: chrono::Duration = chrono::Duration::days(7);
+/// A warning of the monitoring itself (`kind: data`) is information for the daily report until
+/// it has lasted this long (evaluation 2026-12-04, run E6).
+pub const INFO_AT_MOST: chrono::Duration = chrono::Duration::hours(24);
 /// How long a resolved alert message is kept in the state file (its edit is long out by then).
 const KEEP_RESOLVED: chrono::Duration = chrono::Duration::days(7);
 /// The live message of an alert message's repeat in its thread: its name and this.
@@ -105,22 +112,51 @@ pub async fn process_alerts(
         .iter()
         .filter(|i| i.level == IssueLevel::Warning)
         .collect();
+    // the monitoring's own warnings are information for a day; acknowledged alerts are quiet
+    // until they get worse
+    let held = hold_as_info(ctx, issues, details, unknown, now).await;
+    let acks = match ctx.alerts.is_some() && ctx.config.alerts.mutes() {
+        true => acknowledgements(ctx, issues, unknown, now).await,
+        false => Acks::default(),
+    };
     // an event (kind: event) is shown once: never repeated while it lasts
     let event = |code: &str| details.get(code).is_some_and(|d| d.event);
     let due: Vec<&HealthIssue> = criticals
         .into_iter()
         .chain(warnings)
+        .filter(|issue| !held.contains(&issue.code))
+        // acknowledged: quiet when it comes back; on its message its repeat looks again whether
+        // the 🔕 is still there
         .filter(|issue| {
-            ctx.state.read(|state| {
-                state.should_send_alert(&issue.code, cooldown, now)
-                    && !(event(&issue.code) && state.last_alert_sent.contains_key(&issue.code))
-            })
+            !acks.holding.contains(&issue.code)
+                || ctx.state.read(|s| {
+                    s.alert_messages
+                        .iter()
+                        .any(|m| m.active(&issue.code).is_some())
+                })
+        })
+        .filter(|issue| {
+            acks.worse.contains(&issue.code)
+                || ctx.state.read(|state| {
+                    state.should_send_alert(&issue.code, cooldown, now)
+                        && !(event(&issue.code) && state.last_alert_sent.contains_key(&issue.code))
+                })
         })
         .collect();
     let due = hold_for_quiet(ctx, due, issues, details, server_name, unknown, now).await;
 
     if let Some(live) = &ctx.alerts {
-        on_one_message(ctx, live, &due, details, server_name, &forgotten, now).await;
+        on_one_message(
+            ctx,
+            live,
+            &due,
+            details,
+            server_name,
+            &forgotten,
+            &acks,
+            now,
+        )
+        .await;
         return;
     }
 
@@ -136,6 +172,7 @@ pub async fn process_alerts(
             repeats: 0,
             raised: None,
             detail: details.get(&issue.code).cloned(),
+            value: issue.value,
         };
         let msg = format::message(into_text(entry(&line, now, ctx.zone)));
 
@@ -224,6 +261,7 @@ async fn hold_for_quiet<'a>(
                         repeats: 0,
                         raised: Some(now),
                         detail: details.get(&issue.code).cloned(),
+                        value: issue.value,
                     });
                     changed = true;
                 }
@@ -768,28 +806,43 @@ fn repeat_view(message: &AlertMessage, purpose: Purpose) -> Option<View> {
         return None;
     }
     let root = message.event.as_ref()?;
-    let mut pieces = vec![Piece::Markup("🔁 **Still active**".to_owned())];
-    let mut any = false;
-    for (code, text) in &message.repeated {
-        let Some(line) = message.active(code) else {
-            continue;
-        };
-        any = true;
-        pieces.push(Piece::Markup("\n".to_owned()));
-        match message.repeated_detail.get(code) {
-            Some(Detail {
-                subject: Some(subject),
-                summary,
-                ..
-            }) => pieces.extend([
-                Piece::Markup(format!("{} ", line.level.emoji())),
-                Piece::Bold(subject.clone()),
-                Piece::Plain(format!(": {summary}")),
-            ]),
-            _ => pieces.push(Piece::Markup(text.clone())),
+    let mut pieces = Vec::new();
+    // those worse than when they were acknowledged first, under their own heading
+    for (worse, heading) in [
+        (true, "📈 **Worse than when acknowledged**"),
+        (false, "🔁 **Still active**"),
+    ] {
+        let mut any = false;
+        for (code, text) in &message.repeated {
+            let Some(line) = message.active(code) else {
+                continue;
+            };
+            if message.repeated_worse.contains(code) != worse {
+                continue;
+            }
+            if !any {
+                if !pieces.is_empty() {
+                    pieces.push(Piece::Markup("\n".to_owned()));
+                }
+                pieces.push(Piece::Markup(heading.to_owned()));
+                any = true;
+            }
+            pieces.push(Piece::Markup("\n".to_owned()));
+            match message.repeated_detail.get(code) {
+                Some(Detail {
+                    subject: Some(subject),
+                    summary,
+                    ..
+                }) => pieces.extend([
+                    Piece::Markup(format!("{} ", line.level.emoji())),
+                    Piece::Bold(subject.clone()),
+                    Piece::Plain(format!(": {summary}")),
+                ]),
+                _ => pieces.push(Piece::Markup(text.clone())),
+            }
         }
     }
-    if !any {
+    if pieces.is_empty() {
         return None;
     }
     Some(View::new(
@@ -797,30 +850,90 @@ fn repeat_view(message: &AlertMessage, purpose: Purpose) -> Option<View> {
     ))
 }
 
-/// Whether an alert message's repeats are muted now.
-#[derive(Debug, PartialEq, Eq)]
-enum Mute {
-    No,
-    Until(DateTime<Utc>),
-    /// The server could not say: no repeat now, the next poll asks again.
-    Unsure,
+/// What the acknowledgements say this round: the alerts they hold (quiet), and those that got
+/// worse than when they were acknowledged (due now, the acknowledgement ended).
+#[derive(Default)]
+pub(crate) struct Acks {
+    holding: std::collections::HashSet<String>,
+    worse: std::collections::HashSet<String>,
 }
 
-/// Whether an admin's 🔕 on `event` mutes it at `now`: the newest one counts, for
-/// [`MUTED_FOR`] from when it was given. Read from the server each time, so a 🔕 given while
-/// the bot was away counts and one taken back does not.
-async fn muted(ctx: &BotContext, room: &RoomId, event: &EventId, now: DateTime<Utc>) -> Mute {
+/// The acknowledgements at `now`, kept up to date with this round's `issues`: an active alert
+/// at a higher level, or with a higher value (more reallocated sectors), than when it was
+/// acknowledged is worse and ends its acknowledgement; one that is gone is forgotten after
+/// [`ACKNOWLEDGED_GONE_AT_MOST`] (`unknown`: codes this round could not see, kept as they are).
+async fn acknowledgements(
+    ctx: &BotContext,
+    issues: &[HealthIssue],
+    unknown: &(dyn Fn(&str) -> bool + Sync),
+    now: DateTime<Utc>,
+) -> Acks {
+    let active: HashMap<&str, &HealthIssue> = issues.iter().map(|i| (i.code.as_str(), i)).collect();
+    let changed = ctx
+        .state
+        .change(|state| {
+            let mut acks = Acks::default();
+            if state.acknowledged.is_empty() {
+                return acks;
+            }
+            for (code, ack) in &mut state.acknowledged {
+                match active.get(code.as_str()) {
+                    Some(issue) => {
+                        ack.gone = None;
+                        if !ack.holds(now) {
+                            continue;
+                        }
+                        let worse = issue.level.rank() > ack.level.rank()
+                            || matches!((issue.value, ack.value), (Some(v), Some(was)) if v > was);
+                        if worse {
+                            info!(%code, "Acknowledged alert got worse: reported again");
+                            ack.ended = Some(now);
+                            acks.worse.insert(code.clone());
+                        } else {
+                            acks.holding.insert(code.clone());
+                        }
+                    }
+                    None if unknown(code) => {}
+                    None => {
+                        ack.gone.get_or_insert(now);
+                    }
+                }
+            }
+            state.acknowledged.retain(|_, ack| {
+                ack.gone
+                    .is_none_or(|gone| now - gone < ACKNOWLEDGED_GONE_AT_MOST)
+            });
+            acks
+        })
+        .await;
+    changed.unwrap_or_else(|not_saved| {
+        warn!("Failed to save the acknowledgements: {}", not_saved.error);
+        not_saved.value
+    })
+}
+
+/// The server could not say who reacted how: nothing is decided on it this round.
+#[derive(Debug)]
+struct Unsure;
+
+/// When an admin last gave 🔕 on `event` (none: no admin did), read from the server each time,
+/// so a 🔕 given while the bot was away counts and one taken back does not.
+async fn newest_admin_tap(
+    ctx: &BotContext,
+    room: &RoomId,
+    event: &EventId,
+) -> Result<Option<DateTime<Utc>>, Unsure> {
     let Some(room) = ctx.client.get_room(room) else {
-        return Mute::Unsure;
+        return Err(Unsure);
     };
     let collected = match reaction::collect(&room, event).await {
         Ok(collected) => collected,
         Err(error) => {
-            warn!(event_id = %event, "Could not read an alert's reactions, no repeat now: {error}");
-            return Mute::Unsure;
+            warn!(event_id = %event, "Could not read an alert's reactions: {error}");
+            return Err(Unsure);
         }
     };
-    let newest = collected
+    Ok(collected
         .taps
         .iter()
         .filter(|tap| Some(&tap.sender) != collected.own.as_ref())
@@ -833,47 +946,305 @@ async fn muted(ctx: &BotContext, room: &RoomId, event: &EventId, now: DateTime<U
             admin
         })
         .filter_map(|tap| DateTime::from_timestamp_millis(i64::from(tap.at.0)))
-        .max();
-    match newest.map(|at| at + ctx.config.alerts.muted_for()) {
-        Some(until) if now < until => Mute::Until(until),
-        _ => Mute::No,
+        .max())
+}
+
+/// Learns the acknowledgement an admin's 🔕 on `message` gives: its active alerts that were on
+/// it when the 🔕 came (an alert that joined later is not acknowledged by it), unless one was
+/// acknowledged by that 🔕 or a newer one before (an acknowledgement that ended stays ended).
+/// The level and value an alert is acknowledged at are those its message showed; `now`: the
+/// values of this round, for a line kept before values were (none: as shown). A 🔕 taken back
+/// ends what it acknowledged.
+async fn learn_acknowledgement(
+    ctx: &BotContext,
+    message: &AlertMessage,
+    now: &[&HealthIssue],
+) -> Result<(), Unsure> {
+    let Some(event) = &message.event else {
+        return Ok(());
+    };
+    let newest = newest_admin_tap(ctx, &message.room, event).await?;
+    let Some(tap) = newest else {
+        let kept = ctx
+            .state
+            .change(|state| {
+                state.acknowledged.retain(|code, ack| {
+                    let taken_back = ack.message.as_deref() == Some(message.id.as_str());
+                    if taken_back {
+                        info!(%code, "The 🔕 was taken back: no longer acknowledged");
+                    }
+                    !taken_back
+                })
+            })
+            .await;
+        if let Err(not_saved) = kept {
+            warn!("Failed to save an acknowledgement: {}", not_saved.error);
+        }
+        return Ok(());
+    };
+    let current: HashMap<&str, Option<f64>> =
+        now.iter().map(|i| (i.code.as_str(), i.value)).collect();
+    let kept = ctx
+        .state
+        .change(|state| {
+            let Some(message) = state.alert_messages.iter().find(|m| m.id == message.id) else {
+                return;
+            };
+            for line in message.lines.iter().filter(|l| l.resolved.is_none()) {
+                if line.is_event() || line.raised.is_some_and(|joined| joined > tap) {
+                    continue;
+                }
+                if state
+                    .acknowledged
+                    .get(&line.code)
+                    .is_some_and(|ack| ack.at >= tap)
+                {
+                    // taken back, and an older one given before it is the newest now
+                    let ack = &state.acknowledged[&line.code];
+                    if ack.at > tap && ack.message.as_deref() == Some(message.id.as_str()) {
+                        state.acknowledged.remove(&line.code);
+                    } else {
+                        continue;
+                    }
+                }
+                info!(code = %line.code, "Alert acknowledged by an admin's 🔕");
+                let value = line
+                    .value
+                    .or_else(|| current.get(line.code.as_str()).copied().flatten());
+                state.acknowledged.insert(
+                    line.code.clone(),
+                    Ack {
+                        at: tap,
+                        level: line.level.clone(),
+                        value,
+                        headline: headline_text(line),
+                        message: Some(message.id.clone()),
+                        gone: None,
+                        ended: None,
+                    },
+                );
+            }
+        })
+        .await;
+    if let Err(not_saved) = kept {
+        warn!("Failed to save an acknowledgement: {}", not_saved.error);
+    }
+    Ok(())
+}
+
+/// An alert's headline as plain text: `<subject>: <summary>`, or what its line says.
+fn headline_text(line: &AlertLine) -> String {
+    match &line.detail {
+        Some(Detail {
+            subject: Some(subject),
+            summary,
+            ..
+        }) => format!("{subject}: {summary}"),
+        _ => line.message.clone(),
     }
 }
 
-/// Until when each alert (its code) is muted at `now` by an admin's 🔕 on its message: the same
-/// [`muted`] as for the repeats, a question to the server per alert message with an active
-/// alert. `None` when the server could not say for one of them. Nothing is asked, and nothing
-/// is muted, when 🔕 is switched off.
-pub async fn muted_until(
+/// Until when each alert (its code) is acknowledged at `now` (sooner if it gets worse), with
+/// what admins' 🔕 on the open alert messages say now (a question to the server per message).
+/// `None` when the server could not say for one of them. Nothing is asked, and nothing is
+/// acknowledged, when 🔕 is switched off.
+pub async fn acknowledged_until(
     ctx: &BotContext,
     now: DateTime<Utc>,
 ) -> Option<HashMap<String, DateTime<Utc>>> {
-    let mut until = HashMap::new();
     if ctx.alerts.is_none() || !ctx.config.alerts.mutes() {
-        return Some(until);
+        return Some(HashMap::new());
     }
     let messages = ctx.state.read(|state| state.alert_messages.clone());
+    let mut sure = true;
     for message in messages.iter().filter(|m| !m.is_resolved()) {
-        let Some(event) = &message.event else {
-            continue;
-        };
-        match muted(ctx, &message.room, event, now).await {
-            Mute::No => {}
-            Mute::Until(at) => {
-                for line in message.lines.iter().filter(|l| l.resolved.is_none()) {
-                    until.insert(line.code.clone(), at);
+        sure &= learn_acknowledgement(ctx, message, &[]).await.is_ok();
+    }
+    if !sure {
+        return None;
+    }
+    Some(ctx.state.read(|state| {
+        state
+            .acknowledged
+            .iter()
+            .filter(|(_, ack)| ack.holds(now))
+            .map(|(code, ack)| (code.clone(), ack.at + ACKNOWLEDGED_FOR))
+            .collect()
+    }))
+}
+
+/// The acknowledged alerts that are active, as the daily report names them in one line.
+pub fn acknowledged_line(state: &State, now: DateTime<Utc>) -> Option<String> {
+    let mut named: Vec<&str> = state
+        .acknowledged
+        .values()
+        .filter(|ack| ack.holds(now) && ack.gone.is_none())
+        .map(|ack| ack.headline.as_str())
+        .collect();
+    named.sort_unstable();
+    (!named.is_empty()).then(|| named.join(" · "))
+}
+
+// ── The monitoring's own warnings ─────────────────────────────────────────────────
+
+/// The time of the newest daily report at or before `now`.
+pub(crate) fn last_report_at(ctx: &BotContext, now: DateTime<Utc>) -> DateTime<Utc> {
+    let time = ctx.config.schedule.daily_report_time;
+    let today = ctx.zone.at_time(ctx.zone.local(now).date(), time);
+    match today <= now {
+        true => today,
+        false => ctx
+            .zone
+            .at_time(ctx.zone.local(now).date() - chrono::Days::new(1), time),
+    }
+}
+
+/// The evaluation's run E6: a warning that the monitoring sees something badly (`kind: data`:
+/// failed reads, a switch's management that answers unreliably, missing speed tests) is
+/// information for the daily report, not a message, until it has lasted more than
+/// [`INFO_AT_MOST`] at a daily report; then it is raised as usual, right after that report,
+/// the switches' together on one message rather than one by one at night (so at most two days
+/// after it began). A critical one (no backup state at all) is raised at once, as is one already on a
+/// message. A pause shorter than its `settle` does not start it anew. Returns the codes held;
+/// keeps them in the state for the report, the ended ones until a report named them.
+pub(crate) async fn hold_as_info(
+    ctx: &BotContext,
+    issues: &[HealthIssue],
+    details: &Details,
+    unknown: &(dyn Fn(&str) -> bool + Sync),
+    now: DateTime<Utc>,
+) -> std::collections::HashSet<String> {
+    let report = last_report_at(ctx, now);
+    let changed = ctx
+        .state
+        .change(|state| {
+            let on_message: std::collections::HashSet<String> = state
+                .alert_messages
+                .iter()
+                .flat_map(|m| m.lines.iter().filter(|l| l.resolved.is_none()))
+                .map(|l| l.code.clone())
+                .collect();
+            let mut held = std::collections::HashSet::new();
+            let mut seen = Vec::new();
+            for issue in issues {
+                let Some(detail) = details.get(&issue.code) else {
+                    continue;
+                };
+                if detail.kind.as_deref() != Some("data") || issue.level != IssueLevel::Warning {
+                    continue;
+                }
+                seen.push(issue.code.clone());
+                if on_message.contains(&issue.code) {
+                    state.held_info.remove(&issue.code);
+                    continue;
+                }
+                let start = detail.since.unwrap_or(now).min(now);
+                let entry = state
+                    .held_info
+                    .entry(issue.code.clone())
+                    .and_modify(|held| {
+                        let settle = chrono::Duration::seconds(
+                            held.settle_secs
+                                .unwrap_or(RESOLVE_GRACE_MINUTES * 60)
+                                .max(0),
+                        );
+                        if held.gone.is_some_and(|gone| now - gone >= settle) {
+                            held.since = start;
+                        }
+                        held.gone = None;
+                        held.since = held.since.min(start);
+                    })
+                    .or_insert_with(|| HeldInfo {
+                        since: start,
+                        subject: None,
+                        summary: String::new(),
+                        gone: None,
+                        settle_secs: None,
+                    });
+                entry.subject = detail.subject.clone();
+                entry.summary = detail.summary.clone();
+                entry.settle_secs = detail.settle_secs;
+                if entry.since + INFO_AT_MOST > report {
+                    held.insert(issue.code.clone());
+                } else {
+                    info!(code = %issue.code, "Monitoring warning for more than a day: raised");
+                    state.held_info.remove(&issue.code);
                 }
             }
-            Mute::Unsure => return None,
-        }
-    }
-    Some(until)
+            for (code, entry) in &mut state.held_info {
+                if !seen.contains(code) && !unknown(code) {
+                    entry.gone.get_or_insert(now);
+                }
+            }
+            // over (gone for its settle) and named by a report since it ended
+            state.held_info.retain(|_, entry| {
+                let settle = chrono::Duration::seconds(
+                    entry
+                        .settle_secs
+                        .unwrap_or(RESOLVE_GRACE_MINUTES * 60)
+                        .max(0),
+                );
+                !entry
+                    .gone
+                    .is_some_and(|gone| now - gone >= settle && gone < report)
+            });
+            held
+        })
+        .await;
+    changed.unwrap_or_else(|not_saved| {
+        warn!("Failed to save the held information: {}", not_saved.error);
+        not_saved.value
+    })
+}
+
+/// The held monitoring warnings as the daily report lists them at `now`: `(subject, text)`,
+/// the active ones with since when, the ended ones with when they were.
+pub fn held_info_lines(state: &State, now: DateTime<Utc>, zone: Zone) -> Vec<(String, String)> {
+    let mut held: Vec<&HeldInfo> = state.held_info.values().collect();
+    held.sort_by_key(|h| (h.since, h.subject.clone()));
+    held.into_iter()
+        .map(|h| {
+            let subject = h.subject.clone().unwrap_or_else(|| "Prometheus".to_owned());
+            let text = match h.gone {
+                None => format!("{}, since {}", h.summary, since_label(h.since, now, zone)),
+                Some(gone) => format!(
+                    "{}, from {} to {}",
+                    h.summary,
+                    since_label(h.since, now, zone),
+                    since_label(gone, now, zone)
+                ),
+            };
+            (subject, text)
+        })
+        .collect()
+}
+
+/// The bot's own findings that belong to a group of Prometheus' alerts (the evaluation's run
+/// E6): a stale or missing backup joins the open message of the failed backup (`backup`), as a
+/// `fault`. They read as before (no subject).
+pub fn host_details(issues: &[HealthIssue]) -> Details {
+    issues
+        .iter()
+        .filter(|i| i.code.starts_with("backup_stale:") || i.code.starts_with("backup_missing:"))
+        .map(|i| {
+            (
+                i.code.clone(),
+                Detail {
+                    summary: i.message.clone(),
+                    group: Some("backup".to_owned()),
+                    kind: Some("fault".to_owned()),
+                    ..Detail::default()
+                },
+            )
+        })
+        .collect()
 }
 
 /// [`process_alerts`] with the alerts on one message each round: the lines whose issue was
 /// forgotten (`forgotten`: since when gone) are edited to resolved, the `due` alerts that are
 /// on a message already are repeated in its thread (unless muted), the others are a new
 /// message.
+#[allow(clippy::too_many_arguments)]
 async fn on_one_message(
     ctx: &BotContext,
     live: &Live<AlertMessages>,
@@ -881,9 +1252,32 @@ async fn on_one_message(
     details: &Details,
     server_name: &str,
     forgotten: &HashMap<String, DateTime<Utc>>,
+    acks: &Acks,
     now: DateTime<Utc>,
 ) {
     let notice = ctx.config.alerts.resolved_notice;
+    // an admin's 🔕 on a message whose alerts are resolved now still acknowledges them: an
+    // alert that comes and goes stays quiet when it comes back
+    if ctx.config.alerts.mutes() {
+        let resolving: Vec<AlertMessage> = ctx.state.read(|state| {
+            state
+                .alert_messages
+                .iter()
+                .filter(|m| {
+                    m.lines.iter().any(|l| {
+                        l.resolved.is_none()
+                            && !l.is_event()
+                            && !state.last_alert_sent.contains_key(&l.code)
+                    })
+                })
+                .cloned()
+                .collect()
+        });
+        for message in &resolving {
+            // the server away: the alert is not acknowledged, at worst it is news again
+            let _ = learn_acknowledgement(ctx, message, &[]).await;
+        }
+    }
     // resolved: the lines whose issue the state forgot (also one forgotten while this was
     // switched off), and messages long resolved let go
     let changed = ctx
@@ -985,24 +1379,15 @@ async fn on_one_message(
         }
     }
 
-    // a new alert whose group (or parent) has an open message joins it (plan 6.3)
+    // a new alert whose group (or parent) has an open message of its kind joins it (plan 6.3,
+    // the evaluation's run E6)
     let mut joins: Vec<(&AlertMessage, Vec<&HealthIssue>)> = Vec::new();
     let mut alone = Vec::new();
     for issue in new {
-        let keys: Vec<&str> = details
-            .get(&issue.code)
-            .map(|d| {
-                d.group
-                    .iter()
-                    .chain(&d.parent)
-                    .map(String::as_str)
-                    .collect()
+        let open = details.get(&issue.code).and_then(|detail| {
+            messages.iter().find(|m| {
+                m.room == ctx.alert_room_id && m.lines.len() < MAX_LINES && m.joins(detail)
             })
-            .unwrap_or_default();
-        let open = messages.iter().find(|m| {
-            m.room == ctx.alert_room_id
-                && m.lines.len() < MAX_LINES
-                && m.open_groups().iter().any(|g| keys.contains(g))
         });
         match open {
             Some(message) => match joins.iter_mut().find(|(m, _)| m.id == message.id) {
@@ -1019,7 +1404,7 @@ async fn on_one_message(
         raise(ctx, live, &alone, details, server_name, &messages, now).await;
     }
     for (message, issues) in repeats {
-        repeat(ctx, live, message, &issues, details, server_name, now).await;
+        repeat(ctx, live, message, &issues, details, server_name, acks, now).await;
     }
 }
 
@@ -1054,6 +1439,7 @@ async fn raise(
                 repeats: 0,
                 raised: None,
                 detail: details.get(&issue.code).cloned(),
+                value: issue.value,
             })
             .collect(),
         buttons: None,
@@ -1061,6 +1447,7 @@ async fn raise(
         repeated_detail: HashMap::new(),
         joined: Vec::new(),
         resolved_note: Vec::new(),
+        repeated_worse: Vec::new(),
     };
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
     info!(?codes, "Sending alert");
@@ -1111,6 +1498,7 @@ async fn join(
                     repeats: 0,
                     raised: Some(now),
                     detail: details.get(&issue.code).cloned(),
+                    value: issue.value,
                 }));
                 m.joined = codes.clone();
             }
@@ -1145,7 +1533,9 @@ async fn join(
 }
 
 /// The alerts `issues`, due again, as a repeat in the thread of `message`: not while its
-/// first post is still on its way, not while an admin's 🔕 mutes it.
+/// first post is still on its way, not those an admin's 🔕 acknowledged (learnt now, when they
+/// are due). Those worse than when they were acknowledged (`acks`) are said to be.
+#[allow(clippy::too_many_arguments)]
 async fn repeat(
     ctx: &BotContext,
     live: &Live<AlertMessages>,
@@ -1153,20 +1543,30 @@ async fn repeat(
     issues: &[&HealthIssue],
     details: &Details,
     server_name: &str,
+    acks: &Acks,
     now: DateTime<Utc>,
 ) {
     let Some(event) = &message.event else {
         debug!(id = %message.id, "Alert due again, its message is not out yet");
         return;
     };
+    let mut issues = issues.to_vec();
     if ctx.config.alerts.mutes() {
-        match muted(ctx, &message.room, event, now).await {
-            Mute::No => {}
-            Mute::Until(until) => {
-                debug!(event_id = %event, %until, "Alert due again, muted");
-                return;
-            }
-            Mute::Unsure => return,
+        if learn_acknowledgement(ctx, message, &issues).await.is_err() {
+            return;
+        }
+        let holding = |code: &str| {
+            ctx.state.read(|state| {
+                state
+                    .acknowledged
+                    .get(code)
+                    .is_some_and(|ack| ack.holds(now))
+            })
+        };
+        issues.retain(|issue| !holding(&issue.code));
+        if issues.is_empty() {
+            debug!(event_id = %event, "Alert due again, acknowledged");
+            return;
         }
     }
     let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
@@ -1197,6 +1597,13 @@ async fn repeat(
         .iter()
         .filter_map(|issue| Some((issue.code.clone(), details.get(&issue.code)?.clone())))
         .collect();
+    let worse: Vec<String> = issues
+        .iter()
+        .filter(|issue| acks.worse.contains(&issue.code))
+        .map(|issue| issue.code.clone())
+        .collect();
+    let values: HashMap<&str, Option<f64>> =
+        issues.iter().map(|i| (i.code.as_str(), i.value)).collect();
     info!(?codes, event_id = %event, "Repeating alert in its thread");
     let kept = ctx
         .state
@@ -1207,9 +1614,15 @@ async fn repeat(
             if let Some(m) = state.alert_messages.iter_mut().find(|m| m.id == message.id) {
                 m.repeated = repeated;
                 m.repeated_detail = repeated_detail;
+                m.repeated_worse = worse;
                 for line in m.lines.iter_mut().filter(|l| l.resolved.is_none()) {
-                    if codes.contains(&line.code.as_str()) {
+                    if let Some(value) = values.get(line.code.as_str()) {
                         line.repeats += 1;
+                        // what the thread shows now: a 🔕 from now on holds up to it
+                        line.value = *value;
+                        if let Some(issue) = issues.iter().find(|i| i.code == line.code) {
+                            line.level = issue.level.clone();
+                        }
                     }
                 }
             }
@@ -1247,6 +1660,7 @@ mod tests {
             repeats: 0,
             raised: None,
             detail: Some(alert.detail.clone()),
+            value: None,
         }
     }
 
@@ -1262,6 +1676,7 @@ mod tests {
             repeated_detail: HashMap::new(),
             joined: Vec::new(),
             resolved_note: Vec::new(),
+            repeated_worse: Vec::new(),
         }
     }
 
@@ -1273,6 +1688,76 @@ mod tests {
             .iter()
             .find(|a| a.issue.code.starts_with(&format!("prometheus:{name}:")))
             .unwrap()
+    }
+
+    #[test]
+    fn the_daily_report_names_the_held_warnings_and_what_is_acknowledged() {
+        let at = |t: &str| -> DateTime<Utc> { t.parse().unwrap() };
+        let now = at("2026-12-04T07:00:00Z");
+        let held = |since: &str, gone: Option<&str>| HeldInfo {
+            since: at(since),
+            subject: Some("sw-b".to_owned()),
+            summary: "its management answers unreliably".to_owned(),
+            gone: gone.map(at),
+            settle_secs: Some(7200),
+        };
+        let ack = |headline: &str, gone: Option<&str>| Ack {
+            at: at("2026-12-01T09:00:00Z"),
+            level: IssueLevel::Warning,
+            value: Some(1728.0),
+            headline: headline.to_owned(),
+            message: None,
+            gone: gone.map(at),
+            ended: None,
+        };
+        let state = State {
+            held_info: [
+                ("a".to_owned(), held("2026-12-03T23:05:00Z", None)),
+                (
+                    "b".to_owned(),
+                    held("2026-12-03T10:00:00Z", Some("2026-12-03T11:24:00Z")),
+                ),
+            ]
+            .into(),
+            acknowledged: [
+                (
+                    "disk_realloc:sdb".to_owned(),
+                    ack("disk1 (sdb) has 1728 reallocated sectors", None),
+                ),
+                (
+                    "gone".to_owned(),
+                    ack("gone for now", Some("2026-12-03T00:00:00Z")),
+                ),
+                ("office".to_owned(), ack("office: does not answer", None)),
+            ]
+            .into(),
+            ..State::default()
+        };
+        let zone = Zone::default();
+        let lines = held_info_lines(&state, now, zone);
+        assert_eq!(
+            lines,
+            [
+                (
+                    "sw-b".to_owned(),
+                    "its management answers unreliably, from Thu 03 Dec 11:00 to Thu 03 Dec 12:24"
+                        .to_owned()
+                ),
+                (
+                    "sw-b".to_owned(),
+                    "its management answers unreliably, since 00:05".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            acknowledged_line(&state, now).as_deref(),
+            Some("disk1 (sdb) has 1728 reallocated sectors · office: does not answer")
+        );
+        // 30 days after the 🔕: none
+        assert_eq!(
+            acknowledged_line(&state, now + chrono::Duration::days(30)),
+            None
+        );
     }
 
     #[test]

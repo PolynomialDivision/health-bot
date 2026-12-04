@@ -96,17 +96,19 @@ cooldown_secs = 86400
 # false: every alert a message of its own, repeated as a new message, nothing
 # when it is resolved.
 one_message = true
-# 🔕 from an admin (admin_users) on an alert message mutes its repeats for 24
-# hours from the tap; taken back, they come again. Being resolved is still shown,
-# and the same alert raised anew later is a new message. The bot puts a 🔕 under
-# each alert message as a button. Only with one_message.
+# 🔕 from an admin (admin_users) on an alert message acknowledges its alerts for
+# 30 days: no repeats, and no new message when one comes back within 7 days of
+# being gone, until it gets worse (a higher level, more reallocated or pending
+# sectors, more parity errors: "📈 Worse than when acknowledged" in its thread).
+# Taken back, it ends. Being resolved is still shown; the daily report names what
+# is acknowledged in one line. The bot puts a 🔕 under each alert message as a
+# button. Only with one_message.
 mute_reaction = true
 # A critical alert, and one that was repeated, also gets a short "✅ … (resolved
 # after …)" notice in its message's thread once it is resolved (the edit of the
 # line notifies nobody). Only with one_message.
 resolved_notice = true
-# true: 🔕 mutes the message's repeats until it is resolved, at most 7 days from
-# the tap; false (default): for 24 hours from the tap.
+# No effect any more (🔕 acknowledges, above); read so that an older config loads.
 # mute_until_resolved = false
 
 # ── Links under an alert ──────────────────────────────────────────────────────
@@ -115,6 +117,12 @@ resolved_notice = true
 # from an hour before the alert began. Without it: no links.
 # [links]
 # grafana_url = "https://grafana.example.org"
+
+# ── Containers ────────────────────────────────────────────────────────────────
+# The stacks switched off on purpose: containers with the label house-infra.stack
+# set to one of them are never an issue, whatever their state.
+# [docker]
+# disabled_stacks = ["office"]
 
 # ── Backup jobs to monitor ────────────────────────────────────────────────────
 # Add one [[backups]] block per backup job.

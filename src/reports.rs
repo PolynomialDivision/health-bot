@@ -235,6 +235,9 @@ fn section_backups(snap: &UnraidSnapshot) -> String {
 /// finished job, one stopped on purpose (`ContainerInfo::exit_problem`) or one a deploy is
 /// just replacing (`ContainerInfo::not_running_problem`).
 fn stopped_line(c: &ContainerInfo, now: chrono::DateTime<chrono::Utc>) -> String {
+    if c.switched_off {
+        return format!("⚪ {} (stack switched off)", c.name);
+    }
     if c.state == "exited" {
         let icon = if c.exit_problem(now).is_some() {
             "🔴"

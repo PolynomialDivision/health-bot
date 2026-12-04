@@ -54,14 +54,22 @@ pub async fn collect(
     ssh: &SshConfig,
     backup_jobs: &[BackupJobConfig],
     thresholds: &Thresholds,
+    disabled_stacks: &[String],
 ) -> Result<UnraidSnapshot> {
     let ssh_clone = ssh.clone();
     let backup_jobs = backup_jobs.to_vec();
     let server_name = server_name.to_owned();
     let thresholds = thresholds.clone();
+    let disabled_stacks = disabled_stacks.to_vec();
 
     tokio::task::spawn_blocking(move || {
-        collect_blocking(&server_name, &ssh_clone, &backup_jobs, &thresholds)
+        collect_blocking(
+            &server_name,
+            &ssh_clone,
+            &backup_jobs,
+            &thresholds,
+            &disabled_stacks,
+        )
     })
     .await
     .map_err(|e| anyhow::anyhow!("Snapshot task panicked: {e}"))?
@@ -74,6 +82,7 @@ fn collect_blocking(
     ssh: &SshConfig,
     backup_jobs: &[BackupJobConfig],
     thresholds: &Thresholds,
+    disabled_stacks: &[String],
 ) -> Result<UnraidSnapshot> {
     let sess = ssh::connect_blocking(ssh)?;
 
@@ -187,7 +196,8 @@ fn collect_blocking(
         &unraid_ver,
         &cpu_temp_raw,
     );
-    let (docker, docker_read) = read_docker(&docker_raw);
+    let (mut docker, docker_read) = read_docker(&docker_raw);
+    switch_off(&mut docker, disabled_stacks);
     let backups = parse_backups(backup_jobs, &backup_results);
     let ups = parse_ups(&ups_raw);
 
@@ -606,6 +616,16 @@ fn cpu_pct_from_stat(s1: &str, s2: &str) -> f32 {
     (1.0 - delta_idle / delta_total) * 100.0
 }
 
+/// Marks the containers of the stacks switched off on purpose (`[docker] disabled_stacks`).
+pub(crate) fn switch_off(docker: &mut [ContainerInfo], disabled_stacks: &[String]) {
+    for container in docker {
+        container.switched_off = container
+            .stack
+            .as_ref()
+            .is_some_and(|stack| disabled_stacks.contains(stack));
+    }
+}
+
 /// The containers and whether they could be read at all (else no container's alert state
 /// changes: `scheduler`).
 fn read_docker(raw: &str) -> (Vec<ContainerInfo>, bool) {
@@ -683,9 +703,7 @@ fn parse_docker(raw: &str) -> Option<Vec<ContainerInfo>> {
                     .map(str::trim)
                     .filter(|e| !e.is_empty())
                     .map(str::to_owned),
-                ignored: c["Config"]["Labels"]["house-infra.health.ignore"]
-                    .as_str()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+                switched_off: false,
             })
         })
         .collect();
@@ -823,6 +841,7 @@ pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthI
             15,
             &mut deductions,
         );
+        with_value(&mut issues, snap.array.parity_errors);
     }
 
     for disk in &snap.disks {
@@ -867,6 +886,7 @@ pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthI
                     10,
                     &mut deductions,
                 );
+                with_value(&mut issues, smart.reallocated_sectors);
             }
             if smart.pending_sectors > 0 {
                 push(
@@ -880,6 +900,7 @@ pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthI
                     8,
                     &mut deductions,
                 );
+                with_value(&mut issues, smart.pending_sectors);
             }
         }
 
@@ -946,8 +967,8 @@ pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthI
         );
     }
 
-    // Labelled `house-infra.health.ignore=true`: no issue of any kind.
-    for c in snap.docker.iter().filter(|c| !c.ignored) {
+    // Of a stack switched off on purpose: no issue of any kind.
+    for c in snap.docker.iter().filter(|c| !c.switched_off) {
         if c.not_running_problem(snap.taken_at) {
             push(
                 &mut issues,
@@ -1071,7 +1092,15 @@ fn push(
         code: code.to_owned(),
         message: message.to_owned(),
         deduction,
+        value: None,
     });
+}
+
+/// The number the issue pushed last is about (more is worse).
+fn with_value(issues: &mut [HealthIssue], value: u64) {
+    if let Some(issue) = issues.last_mut() {
+        issue.value = Some(value as f64);
+    }
 }
 
 #[cfg(test)]
@@ -1244,7 +1273,7 @@ mod tests {
         assert_eq!(docker[9].finished_at, None);
         assert!(docker[5].oom_killed);
         assert_eq!(docker[0].error, None, "\"\" is no error");
-        assert!(!docker[0].ignored);
+        assert!(!docker[0].switched_off);
         // `[]`: no containers. Nothing printed (the daemon is down) or garbage: unread.
         assert_eq!(parse_docker("[]\n").unwrap().len(), 0);
         assert!(parse_docker("").is_none());
@@ -1275,7 +1304,8 @@ mod tests {
         assert!(vault.started_at.is_some() && vault.created_at.is_some());
         assert!(indexer.oom_killed && indexer.health.is_none() && indexer.stack.is_none());
         assert_eq!(indexer.exit_code, Some(137));
-        assert!(broken.ignored && broken.started_at.is_none());
+        // its label house-infra.health.ignore is read no more (2026-12, run E6)
+        assert!(!broken.switched_off && broken.started_at.is_none());
         assert_eq!(broken.restart_policy.as_deref(), Some(""));
         assert!(broken
             .error
@@ -1288,7 +1318,7 @@ mod tests {
             (Some(""), 12)
         );
         assert_eq!(plain.name, "übung-café");
-        assert!(!plain.ignored && plain.stack.is_none());
+        assert!(!plain.switched_off && plain.stack.is_none());
     }
 
     #[test]
@@ -1371,8 +1401,11 @@ mod tests {
                  mkdir /mnt/user/example: no such device"
             )
         );
-        assert!(docker[6].ignored && docker[7].ignored);
-        assert!(!docker[5].ignored);
+        // the stack `legacy` is switched off on purpose (`[docker] disabled_stacks`)
+        let mut docker = docker;
+        switch_off(&mut docker, &["legacy".to_owned()]);
+        assert!(docker[6].switched_off && docker[7].switched_off);
+        assert!(!docker[5].switched_off);
         let snap = snapshot(docker, now);
         let (points, issues) = score(&snap, &Thresholds::default());
         let found: Vec<(&str, &str)> = issues
@@ -1413,8 +1446,8 @@ mod tests {
         assert_eq!(points, 100 - 6 * 3);
         // `docker compose stop` (exit 0), `docker stop` (143, and 137 after its timeout) of a
         // stack's containers with "always"/"unless-stopped": they are to run, a word each (since
-        // 2026-10-24). Labelled `house-infra.health.ignore=true`: quiet even with exit code 1,
-        // or never started.
+        // 2026-10-24). Of a stack switched off on purpose: quiet even with exit code 1, or never
+        // started.
         for quiet in ["legacy-tool", "sidecar"] {
             assert!(
                 !issues
@@ -1427,7 +1460,7 @@ mod tests {
         assert!(report.contains("🔴 photos (exited, code 143)"), "{report}");
         assert!(report.contains("🔴 files (exited, code 128)"), "{report}");
         assert!(
-            report.contains("⚪ legacy-tool (exited, code 1)"),
+            report.contains("⚪ legacy-tool (stack switched off)"),
             "{report}"
         );
     }

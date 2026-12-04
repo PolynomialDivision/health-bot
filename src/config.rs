@@ -24,6 +24,17 @@ pub struct Config {
     pub prometheus: Option<PrometheusConfig>,
     #[serde(default)]
     pub links: LinksConfig,
+    #[serde(default)]
+    pub docker: DockerConfig,
+}
+
+/// The containers on the host.
+#[derive(Deserialize, Default, Clone)]
+pub struct DockerConfig {
+    /// The house-infra stacks switched off on purpose (`deploy.enabled: false`): their
+    /// containers (label `house-infra.stack`) are never an issue, whatever their state.
+    #[serde(default)]
+    pub disabled_stacks: Vec<String>,
 }
 
 /// Where the links under an alert go.
@@ -263,8 +274,9 @@ pub struct AlertsConfig {
     /// its own, repeated as a new one, nothing when it is resolved (as before 2026-12).
     #[serde(default = "yes")]
     pub one_message: bool,
-    /// 🔕 from an admin on an alert message mutes its repeats for 24 hours; the bot offers it
-    /// as a button. Only with `one_message`.
+    /// 🔕 from an admin on an alert message acknowledges its alerts: no repeats, and no new
+    /// message when one comes back, until it gets worse, for 30 days (`alerts::ACKNOWLEDGED_FOR`);
+    /// the bot offers it as a button. Only with `one_message`.
     #[serde(default = "yes")]
     pub mute_reaction: bool,
     /// A critical alert, and one that was repeated, gets a short "✅ resolved after …" notice
@@ -272,24 +284,18 @@ pub struct AlertsConfig {
     /// `one_message`.
     #[serde(default = "yes")]
     pub resolved_notice: bool,
-    /// 🔕 mutes a message's repeats until it is resolved, at most 7 days from the tap
-    /// (decision D3); off: for 24 hours from the tap, as before.
+    /// No effect since the evaluation's run E6 (🔕 acknowledges, `mute_reaction`); read so that
+    /// a config of the image before still loads. It was: 🔕 mutes a message's repeats until it
+    /// is resolved, at most 7 days (decision D3); off: for 24 hours.
     #[serde(default)]
+    #[allow(dead_code)]
     pub mute_until_resolved: bool,
 }
 
 impl AlertsConfig {
-    /// Whether 🔕 mutes (it needs the alert message).
+    /// Whether 🔕 acknowledges (it needs the alert message).
     pub fn mutes(&self) -> bool {
         self.one_message && self.mute_reaction
-    }
-
-    /// How long a 🔕 mutes from the tap (a resolved message repeats nothing anyway).
-    pub fn muted_for(&self) -> chrono::Duration {
-        match self.mute_until_resolved {
-            true => crate::alerts::MUTED_AT_MOST,
-            false => crate::alerts::MUTED_FOR,
-        }
     }
 }
 
@@ -414,14 +420,18 @@ mod tests {
         assert!(!off.one_message && !off.mutes());
         let no_mute = with("mute_reaction = false");
         assert!(no_mute.one_message && !no_mute.mutes());
-        // decision D3 open: 24 hours unless asked otherwise
-        assert_eq!(with("").muted_for(), chrono::Duration::hours(24));
-        assert_eq!(
-            with("mute_until_resolved = true").muted_for(),
-            chrono::Duration::days(7)
-        );
+        // the key of the image before still loads (it has no effect)
+        assert!(with("mute_until_resolved = true").mutes());
         assert!(with("").resolved_notice && !with("resolved_notice = false").resolved_notice);
         assert_eq!(with("").cooldown_secs, 86400);
+    }
+
+    #[test]
+    fn the_stacks_switched_off_on_purpose_are_named_by_house_infra() {
+        let config: Config = toml::from_str(HOUSE_INFRA).unwrap();
+        assert_eq!(config.docker.disabled_stacks, ["office"]);
+        let example: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(example.docker.disabled_stacks.is_empty());
     }
 
     #[test]

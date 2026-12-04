@@ -259,9 +259,10 @@ pub struct ContainerInfo {
     /// that failed); None or "" when there was none.
     #[serde(default)]
     pub error: Option<String>,
-    /// Labelled `house-infra.health.ignore=true`: never an issue, whatever its state.
+    /// Of a stack switched off on purpose (`[docker] disabled_stacks`): never an issue,
+    /// whatever its state.
     #[serde(default)]
-    pub ignored: bool,
+    pub switched_off: bool,
 }
 
 /// Restarts count while the container's last start is this recent; up that long since,
@@ -313,10 +314,9 @@ impl ContainerInfo {
     /// exit 0 (2026-10-24), and nobody heard of it. Quiet: a job that finished (exit 0), a
     /// container outside the stacks stopped from outside (SIGTERM/SIGKILL from `docker stop`,
     /// the Unraid UI), any that exited in the last `EXITED_GRACE_MINUTES` (a deploy replacing
-    /// it), and one labelled `house-infra.health.ignore=true` (a stack's container stopped on
-    /// purpose for longer).
+    /// it), and one of a stack switched off on purpose (`[docker] disabled_stacks`).
     pub fn exit_problem(&self, now: DateTime<Utc>) -> Option<String> {
-        if self.state != "exited" || self.ignored {
+        if self.state != "exited" || self.switched_off {
             return None;
         }
         if self.finished_at.is_some_and(|at| {
@@ -455,6 +455,21 @@ pub struct HealthIssue {
     pub code: String,
     pub message: String,
     pub deduction: u8,
+    /// The number it is about, where more is worse (a disk's reallocated or pending sectors,
+    /// the parity errors): an acknowledged issue whose number rises is reported again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+}
+
+impl IssueLevel {
+    /// Critical over warning over info.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::Critical => 2,
+            Self::Warning => 1,
+            Self::Info => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

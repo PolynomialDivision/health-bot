@@ -68,6 +68,13 @@ cooldown_secs = 86400
 [links]
 grafana_url = "https://grafana.example.org"
 
+# The stacks switched off on purpose (deploy.enabled false in their stack.yml): their containers
+# (label house-infra.stack) are never an issue. Needs a health-bot image from the evaluation's
+# run E6 on: an older one refuses the table (MXBOT_STRICT_CONFIG), so alerts.disabled_stacks:
+# false before a rollback.
+[docker]
+disabled_stacks = ["office"]
+
 # stacks/backup writes state/last-success after every complete run (docs/BACKUPS.md): a night
 # without one (a failed dump, an unreadable file, a stale tuwunel backup) is reported here.
 [[backups]]

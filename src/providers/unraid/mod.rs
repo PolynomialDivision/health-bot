@@ -13,6 +13,8 @@ pub struct UnraidProvider {
     ssh: crate::providers::ssh::SshConfig,
     backups: Vec<BackupJobConfig>,
     thresholds: Thresholds,
+    /// The stacks switched off on purpose (`[docker] disabled_stacks`).
+    disabled_stacks: Vec<String>,
 }
 
 impl UnraidProvider {
@@ -20,6 +22,7 @@ impl UnraidProvider {
         cfg: &UnraidConfig,
         backups: Vec<BackupJobConfig>,
         thresholds: Thresholds,
+        disabled_stacks: Vec<String>,
     ) -> Result<Self> {
         let ssh = ssh_config(cfg)?;
         Ok(Self {
@@ -27,6 +30,7 @@ impl UnraidProvider {
             ssh,
             backups,
             thresholds,
+            disabled_stacks,
         })
     }
 }
@@ -38,7 +42,14 @@ impl Provider for UnraidProvider {
     }
 
     async fn snapshot(&self) -> Result<ProviderSnapshot> {
-        let snap = collect(&self.name, &self.ssh, &self.backups, &self.thresholds).await?;
+        let snap = collect(
+            &self.name,
+            &self.ssh,
+            &self.backups,
+            &self.thresholds,
+            &self.disabled_stacks,
+        )
+        .await?;
         let score = snap.health_score;
         let issues = snap.issues.clone();
         Ok(ProviderSnapshot {

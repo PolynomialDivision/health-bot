@@ -69,6 +69,66 @@ pub struct State {
     /// message may still be edited). The image before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quiets: Vec<Quiet>,
+
+    /// The alerts an admin acknowledged with 🔕 on their message, by code (also once ended: a
+    /// 🔕 given before counts no more). The image before ignores it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub acknowledged: HashMap<String, Ack>,
+
+    /// The monitoring's own warnings (`kind: data`) held as information for the daily report
+    /// instead of raised, by code (also ended ones, until a report named them). The image
+    /// before ignores it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub held_info: HashMap<String, HeldInfo>,
+}
+
+/// An alert acknowledged by an admin's 🔕: no repeats, and no new message when it comes back,
+/// until it is worse than then, for [`crate::alerts::ACKNOWLEDGED_FOR`] from the 🔕, while it
+/// is not gone for longer than [`crate::alerts::ACKNOWLEDGED_GONE_AT_MOST`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ack {
+    /// When the 🔕 was given.
+    pub at: DateTime<Utc>,
+    /// The alert's level and value (the sectors of a disk) as its message showed them then.
+    pub level: IssueLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// What it said, as the daily report names it.
+    pub headline: String,
+    /// The alert message whose 🔕 it is (taken back there, it ends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Since when the alert is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<DateTime<Utc>>,
+    /// When it ended before its time: the alert got worse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<DateTime<Utc>>,
+}
+
+impl Ack {
+    /// Whether it holds the alert at `now`.
+    pub fn holds(&self, now: DateTime<Utc>) -> bool {
+        self.ended.is_none() && now < self.at + crate::alerts::ACKNOWLEDGED_FOR
+    }
+}
+
+/// A `kind: data` warning held as information (see [`crate::alerts::hold_as_info`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HeldInfo {
+    /// Since when it is active (Prometheus' `activeAt`, or when the bot first saw it), across
+    /// pauses shorter than its `settle`.
+    pub since: DateTime<Utc>,
+    /// Its subject (none: the server) and summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub summary: String,
+    /// Since when it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<DateTime<Utc>>,
+    /// Its `settle`: gone that long, it is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_secs: Option<i64>,
 }
 
 /// A maintenance window: new alerts of `scope` are held on its message instead of raised, and
@@ -130,6 +190,10 @@ pub struct AlertMessage {
     /// The alerts resolved last whose resolution is a note in its thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_note: Vec<String>,
+    /// The alerts of its newest repeat that are worse than when they were acknowledged (the
+    /// image before ignores it and shows them as still active).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeated_worse: Vec<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -157,6 +221,10 @@ pub struct AlertLine {
     /// before, shown as `message`). The image before ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Detail>,
+    /// Its value as last shown (the sectors of a disk): an acknowledgement holds up to it. The
+    /// image before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
 }
 
 /// A Prometheus alert's annotations as the room reads them (plan 5.2: labels are identity,
@@ -189,6 +257,11 @@ pub struct Detail {
     /// `kind: event`: shown once, never resolved, never repeated.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub event: bool,
+    /// `kind`: what is wrong (`outage`, `fault`, `data`, `event`; `state` in the WAN family and
+    /// the rules before run E5 of the evaluation). An alert joins only a line of its kind. The
+    /// image before ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// `settle`: how long it must be gone to count as resolved (none: the default grace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_secs: Option<i64>,
@@ -215,14 +288,25 @@ impl AlertMessage {
             .any(|line| line.resolved.is_none() && !line.is_event())
     }
 
-    /// The groups of its active alerts: an alert of one of them, or whose parent is one, joins
-    /// it.
-    pub fn open_groups(&self) -> Vec<&str> {
+    /// Whether an alert of `detail` joins it: one of its active alerts is of the alert's group or
+    /// its parent's, and of the same kind ([`same_kind`]): an outage of a switch under the
+    /// outage of the switch above, a failed backup's stale backup; not the outage of a switch
+    /// under a port of the switch above that goes up and down.
+    pub fn joins(&self, detail: &Detail) -> bool {
+        let keys: Vec<&str> = detail
+            .group
+            .iter()
+            .chain(&detail.parent)
+            .map(String::as_str)
+            .collect();
         self.lines
             .iter()
             .filter(|line| line.resolved.is_none())
-            .filter_map(|line| line.detail.as_ref()?.group.as_deref())
-            .collect()
+            .filter_map(|line| line.detail.as_ref())
+            .any(|open| {
+                open.group.as_deref().is_some_and(|g| keys.contains(&g))
+                    && same_kind(open.kind_of(), detail.kind_of())
+            })
     }
 
     /// The alert of `code` on it that is not resolved yet.
@@ -238,6 +322,25 @@ impl AlertLine {
     pub fn is_event(&self) -> bool {
         self.detail.as_ref().is_some_and(|d| d.event)
     }
+}
+
+impl Detail {
+    /// Its kind; an event of a line the image before kept (without `kind`) too.
+    pub fn kind_of(&self) -> Option<&str> {
+        self.kind
+            .as_deref()
+            .or(if self.event { Some("event") } else { None })
+    }
+}
+
+/// Whether alerts of kinds `a` and `b` belong on one message: the same kind. `state` (the WAN
+/// family, and every alert of the rules before run E5) and no kind at all (a line kept before
+/// kinds were read) say nothing more and go with `outage`, `fault` and each other, as before;
+/// `data` and `event` only with their own kind.
+pub fn same_kind(a: Option<&str>, b: Option<&str>) -> bool {
+    let unsaid = |k: Option<&str>| matches!(k, None | Some("state"));
+    let a_state = |k: Option<&str>| matches!(k, None | Some("state" | "outage" | "fault"));
+    a == b || (unsaid(a) && a_state(b)) || (unsaid(b) && a_state(a))
 }
 
 impl State {

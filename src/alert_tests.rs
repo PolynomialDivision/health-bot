@@ -53,6 +53,7 @@ fn degraded() -> HealthIssue {
         code: "array_degraded".to_owned(),
         message: "Array degraded".to_owned(),
         deduction: 30,
+        value: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn memory(pct: u8) -> HealthIssue {
         code: "high_memory".to_owned(),
         message: format!("Memory usage high: {pct}%"),
         deduction: 5,
+        value: None,
     }
 }
 
@@ -451,23 +453,41 @@ async fn two_alerts_of_a_round_are_one_message_resolved_line_by_line() {
     );
 }
 
+/// The alerts' acknowledgements have been gone since `ago`.
+async fn acknowledged_gone(polls: &Polls, ago: Duration) {
+    polls
+        .context()
+        .state
+        .change(|state| {
+            for ack in state.acknowledged.values_mut() {
+                ack.gone = Some(Utc::now() - ago);
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// The evaluation's run E6: an admin's 🔕 acknowledges the alert: no repeats for 30 days from
+/// the 🔕 (before: 24 hours, or 7 days with `mute_until_resolved`), none past them; resolved
+/// is still shown, and when it comes back within a week of being gone it stays quiet (a lasting
+/// condition that comes and goes; before: a new message); gone longer, it is news again.
 #[tokio::test]
-async fn a_mute_from_an_admin_holds_the_repeats_for_a_day_and_no_longer() {
+async fn an_admins_mute_acknowledges_the_alert_for_30_days_and_no_longer() {
     let (bench, issues, taps) = alert_bench().await;
     let mut polls = bench.start_with(issues.clone()).await;
     issues.set(&[degraded()]);
     bench.poll(&mut polls, LATER).await;
-    taps.give("$sent-1", ADMIN, "🔕\u{fe0f}", Duration::hours(23));
+    taps.give("$sent-1", ADMIN, "🔕\u{fe0f}", Duration::days(29));
     sent_ago(&polls, 25).await;
     bench.poll(&mut polls, LATER).await;
     assert_eq!(sends(&bench, 2).await, []);
-    // the day since the 🔕 is over
+    // the 30 days since the 🔕 are over
     taps.take_back();
     taps.give(
         "$sent-1",
         ADMIN,
         "🔕",
-        Duration::hours(24) + Duration::minutes(1),
+        Duration::days(30) + Duration::minutes(1),
     );
     bench.poll(&mut polls, LATER).await;
     assert_eq!(
@@ -477,7 +497,7 @@ async fn a_mute_from_an_admin_holds_the_repeats_for_a_day_and_no_longer() {
             &format!("🔁 **Still active**\n{DEGRADED}")
         )]
     );
-    // muted again: resolved is still shown
+    // acknowledged again: resolved is still shown
     taps.give("$sent-1", ADMIN, "🔕", Duration::minutes(5));
     sent_ago(&polls, 25).await;
     bench.poll(&mut polls, LATER).await;
@@ -490,19 +510,21 @@ async fn a_mute_from_an_admin_holds_the_repeats_for_a_day_and_no_longer() {
         sends(&bench, 3).await,
         [edit("$sent-1", DEGRADED_RESOLVED), taken_back("$sent-2")]
     );
-    // the same alert anew: a new message, not muted
+    // back within the week: quiet, also past its cooldown
+    issues.set(&[degraded()]);
+    bench.poll(&mut polls, LATER).await;
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 5).await, []);
+    // gone for more than a week, then back: a new message
+    issues.set(&[]);
+    bench.poll(&mut polls, LATER).await;
+    acknowledged_gone(&polls, Duration::days(7) + Duration::minutes(1)).await;
+    bench.poll(&mut polls, LATER).await;
+    assert!(bench.saved().get("acknowledged").is_none());
     issues.set(&[degraded()]);
     bench.poll(&mut polls, LATER).await;
     assert_eq!(sends(&bench, 5).await, [post(DEGRADED), button("$sent-6")]);
-    sent_ago(&polls, 25).await;
-    bench.poll(&mut polls, LATER).await;
-    assert_eq!(
-        sends(&bench, 7).await,
-        [in_thread(
-            "$sent-6",
-            &format!("🔁 **Still active**\n{DEGRADED}")
-        )]
-    );
 }
 
 #[tokio::test]
@@ -872,11 +894,11 @@ async fn the_alerts_command_lists_each_alert_of_a_bundled_message() {
     );
 }
 
-/// The line of an alert muted by a 🔕 given at `given` (in the bot's zone, Berlin here).
+/// The line of an alert acknowledged by a 🔕 given at `given` (in the bot's zone, Berlin here).
 fn muted_line(polls: &Polls, given: chrono::DateTime<Utc>) -> String {
-    let until = given + crate::alerts::MUTED_FOR;
+    let until = given + crate::alerts::ACKNOWLEDGED_FOR;
     format!(
-        "  🔕 muted until {}",
+        "  🔕 acknowledged until {}, sooner if it gets worse",
         polls.context().zone.local(until).format("%a %d %b %H:%M")
     )
 }
@@ -911,15 +933,16 @@ async fn the_alerts_command_shows_until_when_an_admins_mute_holds_in_the_bots_zo
     // someone who is no admin, and the bot's own button: not counted, as for the repeats
     taps.give("$sent-1", ALICE, "🔕", Duration::minutes(5));
     taps.give("$sent-1", BOT_USER, "🔕", Duration::minutes(1));
+    // acknowledged: when it comes again is no longer the question
     let (answer, expected) = alerts_answer_muted(&polls, Duration::hours(1), |muted| {
-        format!("🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n{muted}")
+        format!("🔕 **Muted alerts**\n• Array degraded\n{muted}")
     })
     .await;
     assert!(
         expected.contains(&answer),
         "{answer:?} is none of {expected:?}"
     );
-    // its cooldown over, still muted: listed (before, not at all)
+    // its cooldown over, still acknowledged: listed
     sent_ago(&polls, 25).await;
     let (answer, expected) = alerts_answer_muted(&polls, Duration::hours(1), |muted| {
         format!("🔕 **Muted alerts**\n• Array degraded\n{muted}")
@@ -932,12 +955,12 @@ async fn the_alerts_command_shows_until_when_an_admins_mute_holds_in_the_bots_zo
     // the 🔕 taken back: as before
     taps.take_back();
     assert_eq!(alerts_answer(&polls).await, "✅ No muted alerts.");
-    // a 🔕 older than a day: over
+    // a 🔕 older than 30 days: over
     taps.give(
         "$sent-1",
         ADMIN,
         "🔕",
-        Duration::hours(24) + Duration::minutes(1),
+        Duration::days(30) + Duration::minutes(1),
     );
     assert_eq!(alerts_answer(&polls).await, "✅ No muted alerts.");
 }
@@ -964,7 +987,7 @@ async fn the_alerts_command_shows_the_mute_of_each_message_on_its_alerts_only() 
     assert_eq!(head, "🔕 **Muted alerts**");
     let expected = |muted: String| -> std::collections::BTreeSet<String> {
         [
-            format!("• Array degraded\n  ⏳ again in 1319 min\n{muted}"),
+            format!("• Array degraded\n{muted}"),
             "• High memory usage\n  ⏳ again in 1319 min".to_owned(),
         ]
         .into()
@@ -989,13 +1012,13 @@ async fn the_alerts_command_says_when_the_server_cannot_tell_about_the_mutes() {
     assert_eq!(
         alerts_answer(&polls).await,
         "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n\
-         ⚠️ Could not read the 🔕 mutes just now."
+         ⚠️ Could not read the 🔕 acknowledgements just now."
     );
     // nothing it could guess from: as before, and the line
     sent_ago(&polls, 25).await;
     assert_eq!(
         alerts_answer(&polls).await,
-        "✅ No muted alerts.\n⚠️ Could not read the 🔕 mutes just now."
+        "✅ No muted alerts.\n⚠️ Could not read the 🔕 acknowledgements just now."
     );
 }
 
@@ -1023,7 +1046,7 @@ async fn the_alerts_command_does_not_wait_long_for_a_server_that_does_not_answer
     assert_eq!(
         answer,
         "🔕 **Muted alerts**\n• Array degraded\n  ⏳ again in 1319 min\n\
-         ⚠️ Could not read the 🔕 mutes just now."
+         ⚠️ Could not read the 🔕 acknowledgements just now."
     );
 }
 
@@ -1841,12 +1864,12 @@ async fn a_critical_or_repeated_alert_resolved_is_also_a_notice_in_the_thread() 
     assert_eq!(notice.content["m.mentions"], json!({}));
 }
 
-// ── 🔕 until resolved (D3) ──────────────────────────────────────────────────────
+// ── 🔕 until resolved (D3), before run E6 ───────────────────────────────────────
 
-/// With `mute_until_resolved`, a 🔕 holds the repeats past a day, up to 7 days from the tap,
-/// and `!health alerts` says so.
+/// `mute_until_resolved` (production's config) is read and changes nothing: a 🔕 holds past
+/// its 7 days, up to 30, and `!health alerts` says so.
 #[tokio::test]
-async fn with_mute_until_resolved_a_mute_holds_up_to_a_week() {
+async fn mute_until_resolved_changes_nothing_any_more() {
     let (bench, issues, taps) = alert_bench().await;
     let until_resolved = |config: String| {
         let on = config.replace(
@@ -1859,30 +1882,12 @@ async fn with_mute_until_resolved_a_mute_holds_up_to_a_week() {
     let mut polls = bench.start_configured(issues.clone(), until_resolved).await;
     issues.set(&[degraded()]);
     bench.poll(&mut polls, LATER).await;
-    taps.give("$sent-1", ADMIN, "🔕", Duration::hours(30));
+    taps.give("$sent-1", ADMIN, "🔕", Duration::days(8));
     sent_ago(&polls, 25).await;
     bench.poll(&mut polls, LATER).await;
-    assert_eq!(sends(&bench, 2).await, [], "held past a day");
+    assert_eq!(sends(&bench, 2).await, [], "held past a week");
     let answer = alerts_answer(&polls).await;
-    assert!(
-        answer.contains("\n  🔕 muted until resolved, at most until "),
-        "{answer}"
-    );
-    taps.take_back();
-    taps.give(
-        "$sent-1",
-        ADMIN,
-        "🔕",
-        Duration::days(7) + Duration::minutes(1),
-    );
-    bench.poll(&mut polls, LATER).await;
-    assert_eq!(
-        sends(&bench, 2).await,
-        [in_thread(
-            "$sent-1",
-            &format!("🔁 **Still active**\n{DEGRADED}")
-        )]
-    );
+    assert!(answer.contains("\n  🔕 acknowledged until "), "{answer}");
 }
 
 // ── Rollback ────────────────────────────────────────────────────────────────────
@@ -2020,6 +2025,7 @@ fn backup_stale() -> HealthIssue {
         code: "backup_stale:House backup".to_owned(),
         message: "Backup stale: House backup (40h ago)".to_owned(),
         deduction: 10,
+        value: None,
     }
 }
 
@@ -2030,15 +2036,26 @@ fn reallocated(sectors: u64) -> HealthIssue {
         code: "disk_realloc:sdb".to_owned(),
         message: format!("disk1 (sdb) has {sectors} reallocated sectors"),
         deduction: 10,
+        value: Some(sectors as f64),
     }
 }
 
 const PORT_LINE: &str = "🟡 **sw-a port 1**: port 1 goes up and down";
 
-/// Today: an outage of sw-b joins the open message of sw-a's port flapping, its parent's
-/// group, although a port going up and down is no outage of sw-a.
+/// sw-a, under sw-core, does not answer (`kind: outage`).
+fn upper_switch_down() -> Value {
+    firing(
+        json!({"alertname": "SwitchDown", "severity": "critical", "switch": "sw-a"}),
+        json!({"summary": "does not answer pings", "subject": "sw-a", "group": "switch/sw-a",
+               "parent": "switch/sw-core", "kind": "outage", "settle": "5m"}),
+    )
+}
+
+/// The evaluation's run E6: an alert joins an open message only through an alert of its own
+/// kind. The outage of sw-b is a message of its own beside sw-a's port that goes up and down
+/// (before: it joined it); under the outage of sw-a it joins.
 #[tokio::test]
-async fn an_alert_of_another_kind_joins_its_parents_message() {
+async fn an_alert_joins_its_parents_message_only_through_its_own_kind() {
     let (bench, issues, _) = alert_bench().await;
     let prometheus = FakePrometheus::start().await;
     let mut polls = bench
@@ -2057,47 +2074,193 @@ async fn an_alert_of_another_kind_joins_its_parents_message() {
         fixture_alert("Watchdog"),
     ]);
     bench.poll(&mut polls, LATER).await;
-    assert_eq!(
-        sends(&bench, 2).await,
-        [
-            edit(
-                "$sent-1",
-                &format!("{PORT_LINE}, {at}\n🔴 **sw-b**: does not answer pings, {at}")
-            ),
-            in_thread(
-                "$sent-1",
-                "➕ **Joined this alert**\n🔴 **sw-b**: does not answer pings"
-            ),
-        ]
-    );
+    let sw_b = format!("🔴 **sw-b**: does not answer pings, {at}");
+    assert_eq!(sends(&bench, 2).await, [post(&sw_b), button("$sent-3")]);
+    // sw-a down: its outage is a message (no outage of sw-core is open); sw-b, raised before,
+    // stays where it is
+    prometheus.firing_raw(vec![
+        port_flapping(),
+        switch_down(),
+        upper_switch_down(),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    let sw_a = format!("🔴 **sw-a**: does not answer pings, {at}");
+    assert_eq!(sends(&bench, 4).await, [post(&sw_a), button("$sent-5")]);
 }
 
-/// Today: a `kind: data` warning (the monitoring sees a switch badly) is a message at once.
+/// The other way round: sw-a down first, then sw-b under it: one message.
 #[tokio::test]
-async fn a_data_warning_is_a_message_at_once() {
+async fn an_outage_under_an_open_outage_joins_it() {
     let (bench, issues, _) = alert_bench().await;
     let prometheus = FakePrometheus::start().await;
     let mut polls = bench
         .start_configured(issues.clone(), prometheus.config())
         .await;
-    prometheus.firing_raw(vec![management_unreliable(), fixture_alert("Watchdog")]);
+    prometheus.firing_raw(vec![upper_switch_down(), fixture_alert("Watchdog")]);
     bench.poll(&mut polls, LATER).await;
-    let at = since(&polls, "2026-12-01T13:45:00Z");
+    prometheus.firing_raw(vec![
+        upper_switch_down(),
+        switch_down(),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
     assert_eq!(
-        sends(&bench, 0).await,
-        [
-            post(&format!(
-                "🟡 **sw-b**: its management answers unreliably, {at}"
-            )),
-            button("$sent-1")
-        ]
+        sends(&bench, 2).await[1],
+        in_thread(
+            "$sent-1",
+            "➕ **Joined this alert**\n🔴 **sw-b**: does not answer pings"
+        )
     );
 }
 
-/// Today: the bot's own "Backup stale" is a message of its own beside the open message of the
-/// failed backup (it has no group).
+/// [`management_unreliable`], active since `ago`.
+fn management_unreliable_since(ago: Duration) -> Value {
+    let mut alert = management_unreliable();
+    alert["activeAt"] = json!((Utc::now() - ago).to_rfc3339());
+    alert
+}
+
+/// The held warnings began `before` the last daily report.
+async fn held_since(polls: &Polls, before: Duration) {
+    let report = crate::alerts::last_report_at(polls.context(), Utc::now());
+    polls
+        .context()
+        .state
+        .change(|s| {
+            for held in s.held_info.values_mut() {
+                held.since = report - before;
+            }
+        })
+        .await
+        .unwrap();
+}
+
+/// The evaluation's run E6: a `kind: data` warning (the monitoring sees a switch badly) is
+/// information in the daily report (before: a message at once); one that has lasted more than
+/// a day at a daily report is raised right after it. A critical one is raised at once.
 #[tokio::test]
-async fn the_bots_own_stale_backup_is_a_message_beside_the_failed_backup() {
+async fn a_data_warning_is_information_until_it_lasted_a_day_at_a_report() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![
+        management_unreliable_since(Duration::hours(1)),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 0).await, []);
+    // the next morning's report names it
+    bench.poll(&mut polls, "2026-12-02T07:00:00Z").await;
+    let report = sent_since(&bench, 0).await[0].body().to_owned();
+    let since = crate::alerts::since_label(
+        Utc::now() - Duration::hours(1),
+        Utc::now(),
+        polls.context().zone,
+    );
+    assert!(
+        report.ends_with(&format!(
+            "\n\n📡 **Monitoring**: Prometheus reachable, 0 alerts open\n\
+             ℹ️ **sw-b**: its management answers unreliably, since {since}"
+        )),
+        "{report}"
+    );
+    // a day old an hour after the last report: held until the next one
+    let seen = bench.server.sent().await.len();
+    held_since(&polls, Duration::hours(23)).await;
+    bench.poll(&mut polls, "2026-12-02T07:05:00Z").await;
+    assert!(
+        sends(&bench, seen)
+            .await
+            .iter()
+            .all(|s| s.3.starts_with("🩺")),
+        "only a report"
+    );
+    // more than a day old at the last report: raised
+    held_since(&polls, Duration::hours(25)).await;
+    bench.poll(&mut polls, "2026-12-02T07:05:00Z").await;
+    let sent: Vec<_> = sends(&bench, seen)
+        .await
+        .into_iter()
+        .filter(|s| !s.3.starts_with("🩺"))
+        .collect();
+    assert!(
+        sent[0]
+            .3
+            .starts_with("🟡 **sw-b**: its management answers unreliably"),
+        "{sent:?}"
+    );
+    assert!(bench.saved().get("held_info").is_none());
+    // critical: at once
+    let mut missing = management_unreliable_since(Duration::hours(1));
+    missing["labels"]["switch"] = json!("sw-c");
+    missing["labels"]["severity"] = json!("critical");
+    missing["annotations"]["subject"] = json!("sw-c");
+    missing["annotations"]["group"] = json!("switch/sw-c");
+    prometheus.firing_raw(vec![
+        management_unreliable_since(Duration::hours(1)),
+        missing,
+        fixture_alert("Watchdog"),
+    ]);
+    let seen = bench.server.sent().await.len();
+    bench.poll(&mut polls, "2026-12-02T07:05:00Z").await;
+    let sent = sends(&bench, seen).await;
+    assert!(
+        sent.len() == 2 && sent[0].3.starts_with("🔴 **sw-c**"),
+        "a message and its button: {sent:?}"
+    );
+}
+
+/// A held warning gone and back within its `settle` is the same one, since when it began.
+#[tokio::test]
+async fn a_held_warning_back_within_its_settle_is_the_same_one() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![
+        management_unreliable_since(Duration::hours(3)),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    prometheus.firing_raw(vec![fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let gone = polls
+        .context()
+        .state
+        .read(|s| s.held_info.values().next().unwrap().gone);
+    assert!(gone.is_some());
+    // back within its settle (2 hours): the same one, since when it began
+    prometheus.firing_raw(vec![
+        management_unreliable_since(Duration::minutes(5)),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    let held = polls
+        .context()
+        .state
+        .read(|s| s.held_info.values().next().unwrap().clone());
+    assert!(held.gone.is_none() && Utc::now() - held.since > Duration::hours(2));
+    assert_eq!(sends(&bench, 0).await, []);
+}
+
+/// Cloud's app updates, held back without a backup (`parent: backup`, as in the rules).
+fn app_updates_stale() -> Value {
+    firing(
+        json!({"alertname": "CloudAppUpdatesStale", "severity": "warning"}),
+        json!({"summary": "app updates are missing", "subject": "Cloud", "group": "cloud",
+               "parent": "backup", "kind": "fault", "settle": "1h"}),
+    )
+}
+
+/// The evaluation's run E6: the bot's own "Backup stale" joins the open message of the failed
+/// backup as a further line (before: a message of its own), and so do the app updates that
+/// wait for a backup: one message for the chain.
+#[tokio::test]
+async fn the_bots_own_stale_backup_joins_the_failed_backup() {
     let (bench, issues, _) = alert_bench().await;
     let prometheus = FakePrometheus::start().await;
     let mut polls = bench
@@ -2106,35 +2269,321 @@ async fn the_bots_own_stale_backup_is_a_message_beside_the_failed_backup() {
     prometheus.firing_raw(vec![backup_failed(), fixture_alert("Watchdog")]);
     bench.poll(&mut polls, LATER).await;
     let at = since(&polls, "2026-12-01T13:45:00Z");
-    assert_eq!(
-        sends(&bench, 0).await,
-        [
-            post(&format!("🔴 **Backup**: the nightly backup failed, {at}")),
-            button("$sent-1")
-        ]
-    );
+    let failed = format!("🔴 **Backup**: the nightly backup failed, {at}");
+    assert_eq!(sends(&bench, 0).await, [post(&failed), button("$sent-1")]);
     issues.set(&[backup_stale()]);
     bench.poll(&mut polls, LATER).await;
     assert_eq!(
         sends(&bench, 2).await,
         [
-            post("🟡 **NAS**: Backup stale: House backup (40h ago)"),
-            button("$sent-3")
+            edit(
+                "$sent-1",
+                &format!("{failed}\n🟡 **NAS**: Backup stale: House backup (40h ago)")
+            ),
+            in_thread(
+                "$sent-1",
+                "➕ **Joined this alert**\n🟡 **NAS**: Backup stale: House backup (40h ago)"
+            ),
         ]
+    );
+    prometheus.firing_raw(vec![
+        backup_failed(),
+        app_updates_stale(),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    let sent = sends(&bench, 4).await;
+    assert_eq!(
+        sent[1],
+        in_thread(
+            "$sent-1",
+            "➕ **Joined this alert**\n🟡 **Cloud**: app updates are missing"
+        ),
+        "{sent:?}"
     );
 }
 
-/// Today: a 🔕 holds the repeats also when the sector count rises meanwhile.
+/// The evaluation's run E6: an acknowledged disk is reported again once its sectors rise
+/// (before: the 🔕 held it); a new 🔕 holds it at the new count.
 #[tokio::test]
-async fn a_mute_holds_also_when_the_sector_count_rises() {
+async fn an_acknowledged_disk_is_reported_again_when_its_sectors_rise() {
     let (bench, issues, taps) = alert_bench().await;
     let mut polls = bench.start_with(issues.clone()).await;
     issues.set(&[reallocated(1728)]);
     bench.poll(&mut polls, LATER).await;
     taps.give("$sent-1", ADMIN, "🔕", Duration::hours(1));
-    issues.set(&[reallocated(1800)]);
+    sent_ago(&polls, 25).await;
     bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 2).await, [], "acknowledged");
+    // the same count, a day later: quiet
     sent_ago(&polls, 25).await;
     bench.poll(&mut polls, LATER).await;
     assert_eq!(sends(&bench, 2).await, []);
+    issues.set(&[reallocated(1800)]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await,
+        [in_thread(
+            "$sent-1",
+            "📈 **Worse than when acknowledged**\n🟡 **NAS**: disk1 (sdb) has 1800 reallocated sectors"
+        )]
+    );
+    // the old 🔕 counts no more; a new one holds at 1800
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 3).await,
+        [in_thread(
+            "$sent-1",
+            "🔁 **Still active**\n🟡 **NAS**: disk1 (sdb) has 1800 reallocated sectors"
+        )]
+    );
+    taps.give("$sent-1", ADMIN, "🔕", Duration::minutes(1));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, 4).await, []);
+    let saved = bench.saved();
+    assert_eq!(saved["acknowledged"]["disk_realloc:sdb"]["value"], 1800.0);
+}
+
+/// The evaluation's run E6, for its state across the update: what the image before it
+/// (fd15fbb: its `State`, `AlertMessage`, `AlertLine` and `Detail`, the fields copied) reads.
+mod before_e6 {
+    use std::collections::HashMap;
+
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Serialize};
+
+    use crate::providers::unraid::types::IssueLevel;
+
+    #[derive(Serialize, Deserialize)]
+    pub struct State {
+        #[serde(default)]
+        pub last_alert_sent: HashMap<String, DateTime<Utc>>,
+        #[serde(default)]
+        pub resolved_since: HashMap<String, DateTime<Utc>>,
+        #[serde(default)]
+        pub last_daily_report: Option<chrono::NaiveDate>,
+        #[serde(default)]
+        pub last_weekly_report: Option<u32>,
+        #[serde(default)]
+        pub prometheus_failures: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub watchdog_seen: Option<DateTime<Utc>>,
+        #[serde(default)]
+        pub backups_initialized: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub alert_messages: Vec<AlertMessage>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct AlertMessage {
+        pub id: String,
+        pub room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub event: Option<String>,
+        pub raised: DateTime<Utc>,
+        pub lines: Vec<AlertLine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub buttons: Option<mxbot_common::reaction::Buttons>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub repeated: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        pub repeated_detail: HashMap<String, Detail>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub joined: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub resolved_note: Vec<String>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct AlertLine {
+        pub code: String,
+        pub level: IssueLevel,
+        pub server: String,
+        pub message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resolved: Option<DateTime<Utc>>,
+        #[serde(default)]
+        pub repeats: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub raised: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<Detail>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub struct Detail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub subject: Option<String>,
+        pub summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parent: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub event: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub settle_secs: Option<i64>,
+    }
+}
+
+/// A state file with all that run E6 adds (an acknowledgement, a held `kind: data` warning, a
+/// line's value, a detail's kind, a worse repeat), and the bench that wrote it.
+async fn state_of_run_e6() -> (Bench, Issues, Taps, FakePrometheus, Polls, String) {
+    let (bench, issues, taps) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![
+        port_flapping(),
+        management_unreliable_since(Duration::hours(1)),
+        fixture_alert("Watchdog"),
+    ]);
+    issues.set(&[reallocated(1728)]);
+    bench.poll(&mut polls, LATER).await;
+    taps.give("$sent-1", ADMIN, "🔕", Duration::minutes(5));
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    issues.set(&[reallocated(1800)]);
+    bench.poll(&mut polls, LATER).await;
+    let raw = std::fs::read_to_string(bench.store.join("state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["acknowledged"]["disk_realloc:sdb"]["value"], 1728.0);
+    assert!(saved["held_info"].as_object().is_some_and(|h| h.len() == 1));
+    let message = &saved["alert_messages"][0];
+    assert_eq!(message["repeated_worse"], json!(["disk_realloc:sdb"]));
+    let lines = message["lines"].as_array().unwrap();
+    assert!(lines.iter().any(|l| l["value"] == 1800.0));
+    assert!(lines.iter().any(|l| l["detail"]["kind"] == "fault"));
+    (bench, issues, taps, prometheus, polls, raw)
+}
+
+/// Rollback: the image before E6 reads the state file this one writes, its alert messages as
+/// they are, and leaves the new fields out when it writes it again.
+#[tokio::test]
+async fn the_image_before_e6_reads_the_state_file_this_one_writes() {
+    let (_bench, _, _, _, _polls, raw) = state_of_run_e6().await;
+    let before: before_e6::State = serde_json::from_str(&raw).unwrap();
+    assert_eq!(before.alert_messages.len(), 1);
+    let message = &before.alert_messages[0];
+    assert_eq!(message.lines.len(), 2);
+    assert_eq!(message.repeated.len(), 1);
+    assert!(message
+        .lines
+        .iter()
+        .all(|l| l.detail.is_none() || !l.detail.as_ref().unwrap().event));
+    let written: Value = serde_json::to_value(&before).unwrap();
+    assert!(written.get("acknowledged").is_none() && written.get("held_info").is_none());
+}
+
+/// Update: this image reads a state file of the image before (here: its own, as the image before
+/// writes it back), and learns the 🔕 that was given then from the server: the repeat stays
+/// quiet, more sectors are reported as worse.
+#[tokio::test]
+async fn this_image_reads_the_state_file_of_the_image_before_e6_and_learns_its_mutes() {
+    let (bench, issues, _taps, _prometheus, polls, raw) = state_of_run_e6().await;
+    drop(polls);
+    let before: before_e6::State = serde_json::from_str(&raw).unwrap();
+    let mut old: Value = serde_json::to_value(&before).unwrap();
+    // as the image before wrote it: the disk at 1728, nothing repeated as worse
+    old["alert_messages"][0]["repeated"] = json!([]);
+    std::fs::write(
+        bench.store.join("state.json"),
+        serde_json::to_string(&old).unwrap(),
+    )
+    .unwrap();
+    let loaded: crate::state::State = serde_json::from_value(old).unwrap();
+    assert!(loaded.acknowledged.is_empty() && loaded.held_info.is_empty());
+    assert!(loaded.alert_messages[0]
+        .lines
+        .iter()
+        .all(|l| l.value.is_none()));
+
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    prometheus.firing_raw(vec![port_flapping(), fixture_alert("Watchdog")]);
+    issues.set(&[reallocated(1728)]);
+    let seen = bench.server.sent().await.len();
+    sent_ago(&polls, 25).await;
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(sends(&bench, seen).await, [], "the 🔕 given before holds");
+    assert_eq!(
+        bench.saved()["acknowledged"]["disk_realloc:sdb"]["value"],
+        1728.0
+    );
+    issues.set(&[reallocated(1800)]);
+    bench.poll(&mut polls, LATER).await;
+    let sent = sends(&bench, seen).await;
+    assert!(
+        sent.len() == 1 && sent[0].3.starts_with("📈 **Worse than when acknowledged**"),
+        "{sent:?}"
+    );
+}
+
+/// The rules before run E5 carry no `kind`: their alerts still join by `group` and `parent` as
+/// before (no kind is a state, which joins outages and faults), and none is held as information.
+#[tokio::test]
+async fn this_image_reads_the_annotations_of_the_rules_before_e5() {
+    let (bench, issues, _) = alert_bench().await;
+    let prometheus = FakePrometheus::start().await;
+    let mut polls = bench
+        .start_configured(issues.clone(), prometheus.config())
+        .await;
+    let unkinded = |mut alert: Value| {
+        alert["annotations"].as_object_mut().unwrap().remove("kind");
+        alert
+    };
+    let switch = unkinded(grouped(
+        "SwitchDown",
+        "sw-a",
+        "does not answer pings",
+        "switch/sw-a",
+        "",
+    ));
+    prometheus.firing_raw(vec![switch.clone(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    let ap = unkinded(grouped(
+        "ApDown",
+        "ap-example",
+        "is down",
+        "ap/ap-example",
+        "switch/sw-a",
+    ));
+    prometheus.firing_raw(vec![switch.clone(), ap.clone(), fixture_alert("Watchdog")]);
+    bench.poll(&mut polls, LATER).await;
+    assert_eq!(
+        sends(&bench, 2).await[1],
+        in_thread(
+            "$sent-1",
+            "➕ **Joined this alert**\n🔴 **ap-example**: is down"
+        )
+    );
+    // a fault of the rules after E5 under it joins too (an unsaid kind is a state)
+    prometheus.firing_raw(vec![
+        switch,
+        ap,
+        port_flapping_of("sw-a"),
+        fixture_alert("Watchdog"),
+    ]);
+    bench.poll(&mut polls, LATER).await;
+    let sent = sends(&bench, 4).await;
+    assert!(
+        sent[1].3.starts_with("➕ **Joined this alert**"),
+        "{sent:?}"
+    );
+    assert!(bench.saved().get("held_info").is_none());
+}
+
+/// [`port_flapping`] of a port of `switch` (its group `switch/<switch>`).
+fn port_flapping_of(switch: &str) -> Value {
+    let mut alert = port_flapping();
+    alert["labels"]["switch"] = json!(switch);
+    alert["annotations"]["group"] = json!(format!("switch/{switch}"));
+    alert["annotations"]["subject"] = json!(format!("{switch} port 1"));
+    alert
 }

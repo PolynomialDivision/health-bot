@@ -105,6 +105,7 @@ pub fn not_evaluating(last_seen: DateTime<Utc>, now: DateTime<Utc>) -> HealthIss
             "Prometheus answers but evaluates no rules: its Watchdog alert has been missing or old for {minutes} minutes. Its alerts are held as they were (none is shown as resolved) until it is back."
         ),
         deduction: 0,
+        value: None,
     }
 }
 
@@ -115,6 +116,7 @@ pub fn unreachable(error: &anyhow::Error) -> HealthIssue {
         code: "prometheus_unreachable".to_owned(),
         message: format!("Prometheus not reachable, its alerts are not seen: {error:#}"),
         deduction: 0,
+        value: None,
     }
 }
 
@@ -170,6 +172,7 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
                     format!("{summary}: {description}")
                 },
                 deduction: 0,
+                value: None,
             };
             let text = |key: &str| {
                 annotations[key]
@@ -199,6 +202,7 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
                 group: text("group"),
                 parent: text("parent"),
                 event: text("kind").as_deref() == Some("event"),
+                kind: text("kind"),
                 settle_secs: text("settle").and_then(|s| duration_secs(&s)),
             };
             let blinds = text("blinds")

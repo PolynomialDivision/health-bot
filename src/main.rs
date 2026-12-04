@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
         &config.unraid,
         config.backups.clone(),
         config.thresholds.clone(),
+        config.docker.disabled_stacks.clone(),
     )
     .context("Building Unraid provider")?;
 
