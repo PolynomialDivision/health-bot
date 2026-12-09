@@ -12,7 +12,8 @@ anyhow             = "1"
 async-trait        = "0.1"
 base64             = "0.22"
 chrono             = { version = "0.4", features = ["serde"] }
-mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["markdown", "schedule"] }
+# `directory`: the house directory's client, for the notices to residents (src/residents.rs).
+mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["directory", "markdown", "schedule"] }
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
 ssh2               = "0.9"

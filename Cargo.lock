@@ -1211,8 +1211,12 @@ version = "0.1.0"
 source = "git+https://github.com/PolynomialDivision/mxbot-common#fa08407fa5d25cfba057afea966e9d0d6346164f"
 dependencies = [
  "anyhow",
+ "chrono",
+ "reqwest",
  "ruma",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tracing",
 ]
 

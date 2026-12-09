@@ -26,6 +26,75 @@ pub struct Config {
     pub links: LinksConfig,
     #[serde(default)]
     pub docker: DockerConfig,
+    /// Alerts for one resident go to them as a private message (none: they are dropped).
+    #[serde(default)]
+    pub residents: Option<ResidentsConfig>,
+}
+
+/// `[residents]`: Prometheus alerts with `audience="resident"` and `person` go to that person
+/// in a private chat (src/residents.rs), found in the house directory.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentsConfig {
+    /// The house directory's base URL (`GET <url>/v1/snapshot`).
+    pub directory_url: String,
+    /// Environment variable with the bot's bearer token for it.
+    #[serde(default = "default_directory_token_env")]
+    pub directory_token_env: String,
+    /// How long a read of the directory is used before it is read again.
+    #[serde(default = "default_directory_refresh")]
+    pub directory_refresh_minutes: u64,
+    /// The oldest snapshot (its `generated_at`) a notice is sent from.
+    #[serde(default = "default_directory_stale_after")]
+    pub directory_stale_after_minutes: u64,
+    /// At most one message per person and alert name in this many days; an alert that still
+    /// fires after them gets a reminder.
+    #[serde(default = "default_reminder_days")]
+    pub reminder_days: u32,
+    /// At most this many messages to residents, all together, in an hour; the rest wait.
+    #[serde(default = "default_max_new_per_hour")]
+    pub max_new_per_hour: u32,
+    /// `[residents.links]`: the link of a notice whose alert brings none (`link`), by the
+    /// alert's `group` annotation. Plain http(s) addresses.
+    #[serde(default)]
+    pub links: std::collections::BTreeMap<String, String>,
+}
+
+fn default_directory_token_env() -> String {
+    "DIRECTORY_TOKEN".to_owned()
+}
+fn default_directory_refresh() -> u64 {
+    15
+}
+fn default_directory_stale_after() -> u64 {
+    60
+}
+fn default_reminder_days() -> u32 {
+    14
+}
+fn default_max_new_per_hour() -> u32 {
+    3
+}
+
+impl ResidentsConfig {
+    /// The directory reader's settings, as the fleet's client takes them.
+    pub fn reader(&self) -> mxbot_common::directory::DirectoryConfig {
+        mxbot_common::directory::DirectoryConfig {
+            url: self.directory_url.clone(),
+            token_env: self.directory_token_env.clone(),
+            refresh_minutes: self.directory_refresh_minutes,
+            stale_after_minutes: self.directory_stale_after_minutes,
+        }
+    }
+
+    pub fn reminder(&self) -> chrono::Duration {
+        chrono::Duration::days(i64::from(self.reminder_days))
+    }
+
+    /// The configured link for an alert of `group` (`[residents.links]`).
+    pub fn link_for(&self, group: Option<&str>) -> Option<&str> {
+        self.links.get(group?).map(String::as_str)
+    }
 }
 
 /// The containers on the host.
@@ -69,6 +138,25 @@ impl Config {
             let scheme = url.starts_with("https://") || url.starts_with("http://");
             if !scheme || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 anyhow::bail!("[links] grafana_url must be an http(s):// address, not {url:?}");
+            }
+        }
+        if let Some(residents) = &self.residents {
+            let url = &residents.directory_url;
+            let scheme = url.starts_with("https://") || url.starts_with("http://");
+            if !scheme || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "[residents] directory_url must be an http(s):// address, not {url:?}"
+                );
+            }
+            if residents.reminder_days == 0 || residents.max_new_per_hour == 0 {
+                anyhow::bail!("[residents] reminder_days and max_new_per_hour must be at least 1");
+            }
+            for (group, url) in &residents.links {
+                if !crate::prometheus::is_plain_link(url) {
+                    anyhow::bail!(
+                        "[residents.links] {group} must be a plain http(s):// address, not {url:?}"
+                    );
+                }
             }
         }
         for job in &self.backups {
@@ -450,6 +538,38 @@ mod tests {
         assert!(with("grafana.example.org").validate().is_err());
         assert!(with("javascript:alert(1)").validate().is_err());
         assert!(with("https://grafana.example.org/ x").validate().is_err());
+    }
+
+    #[test]
+    fn the_residents_section_is_optional_and_takes_its_token_from_the_environment() {
+        let example: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(example.residents.is_none());
+        let on = EXAMPLE
+            .replace("# [residents]", "[residents]")
+            .replace("# directory_url ", "directory_url ");
+        let config: Config = toml::from_str(&on).unwrap();
+        config.validate().unwrap();
+        let residents = config.residents.unwrap();
+        assert_eq!(residents.directory_url, "http://directory.example:8080");
+        assert_eq!(residents.directory_token_env, "DIRECTORY_TOKEN");
+        assert_eq!(
+            (residents.reminder_days, residents.max_new_per_hour),
+            (14, 3)
+        );
+        let reader = residents.reader();
+        assert_eq!(
+            (reader.refresh_minutes, reader.stale_after_minutes),
+            (15, 60)
+        );
+        let with = |more: &str| {
+            toml::from_str::<Config>(
+                &on.replace("[residents]\n", &format!("[residents]\n{more}\n")),
+            )
+        };
+        // a token in the file is refused, not ignored
+        assert!(with("directory_token = \"secret\"").is_err());
+        assert!(with("max_new_per_hour = 0").unwrap().validate().is_err());
+        assert!(with("reminder_days = 0").unwrap().validate().is_err());
     }
 
     // These values end up in a remote shell command, so the allow-lists

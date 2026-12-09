@@ -79,6 +79,8 @@ pub(crate) struct Bench {
     pub(crate) bot: Bot,
     pub(crate) store: PathBuf,
     pub(crate) alive: Alive,
+    /// What the house directory answers (`[residents]`); `None`: it does not answer.
+    pub(crate) directory: crate::residents::Fixed,
 }
 
 impl Drop for Bench {
@@ -109,6 +111,7 @@ impl Bench {
             bot,
             store,
             alive,
+            directory: Default::default(),
         }
     }
 
@@ -172,6 +175,12 @@ impl Bench {
             ),
             false => None,
         };
+        let residents = config.residents.as_ref().map(|config| {
+            Arc::new(crate::residents::Residents::fixed(
+                config,
+                self.directory.clone(),
+            ))
+        });
         let ctx = BotContext {
             config: Arc::new(config),
             state,
@@ -183,6 +192,7 @@ impl Bench {
             alerts,
             providers: Arc::new(vec![Box::new(provider) as Box<dyn Provider>]),
             clock,
+            residents,
         };
         Polls::new(ctx)
     }
@@ -389,6 +399,10 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         quiets: Vec::new(),
         acknowledged: Default::default(),
         held_info: Default::default(),
+        resident_notices: Default::default(),
+        resident_sent: Vec::new(),
+        resident_held_told: false,
+        resident_directory_unreadable: None,
     };
     assert_eq!(serde_json::to_string_pretty(&state).unwrap(), EVERY_FIELD);
 

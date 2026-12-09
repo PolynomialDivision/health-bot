@@ -17,6 +17,7 @@ mod format;
 mod prometheus;
 mod providers;
 mod reports;
+mod residents;
 mod scheduler;
 mod state;
 
@@ -100,6 +101,10 @@ async fn main() -> Result<()> {
         alerts: alert_messages.clone(),
         providers,
         clock: Default::default(),
+        residents: config
+            .residents
+            .as_ref()
+            .map(|config| Arc::new(residents::Residents::open(config))),
     };
     // what had to wait for the homeserver (also from before a restart): when it is back
     if let Some(live) = alert_messages {
@@ -159,5 +164,7 @@ mod alert_tests;
 mod inbound_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod resident_tests;
 #[cfg(test)]
 mod scheduler_tests;

@@ -80,6 +80,64 @@ pub struct State {
     /// before ignores it.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub held_info: HashMap<String, HeldInfo>,
+
+    /// The newest message to a resident about an alert of theirs (`[residents]`), by
+    /// `<person>/<alert name>`: kept past the alert's end, so that nothing follows for
+    /// `reminder_days`. The image before ignores it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub resident_notices: HashMap<String, ResidentNotice>,
+
+    /// When the messages to residents of the last hour were sent (`max_new_per_hour`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resident_sent: Vec<DateTime<Utc>>,
+
+    /// The alert room was told that notices to residents are held back (once, until none is).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resident_held_told: bool,
+
+    /// Notices to residents wait for a house directory that cannot be read (until it can).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_directory_unreadable: Option<Unreadable>,
+}
+
+/// Since when notices wait for the directory, and whether the alert room was told (once).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Unreadable {
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+}
+
+/// A message to a resident about an alert of theirs ([`crate::residents`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ResidentNotice {
+    /// The alert (its code) the message is about.
+    pub code: String,
+    /// When it was sent.
+    pub sent: DateTime<Utc>,
+    pub room: OwnedRoomId,
+    pub event: OwnedEventId,
+    /// What it says, for its edits.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// It is a reminder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminder: bool,
+    /// `kind: event`: never edited to resolved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+    /// The alert's `settle` (none: the default grace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_secs: Option<i64>,
+    /// Since when the alert is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<DateTime<Utc>>,
+    /// The alert is resolved (gone for its grace), and whether the message says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_resolved: bool,
 }
 
 /// An alert acknowledged by an admin's 🔕: no repeats, and no new message when it comes back,

@@ -28,6 +28,21 @@ pub struct Alert {
     pub blinds: Vec<String>,
     /// Its value when it was evaluated.
     pub value: Option<f64>,
+    /// Set for an alert that belongs to one resident: it goes to them, never into the room.
+    pub resident: Option<Resident>,
+}
+
+/// What an alert with the labels `audience="resident"` and `person` says to that person.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resident {
+    /// The person's id in the house directory (`person`).
+    pub person: String,
+    /// The rule's name: a person gets one message per name in `[residents] reminder_days`.
+    pub name: String,
+    /// `resident_de` and `resident_en`, German first; without both, the summary.
+    pub text: String,
+    /// `link`: an http(s) address shown after the text.
+    pub link: Option<String>,
 }
 
 /// The firing alerts of the Prometheus at `url` (http://host:port, no TLS: the house network),
@@ -209,11 +224,28 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
                 .map(|b| b.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default();
             let value = a["value"].as_str().and_then(|v| v.parse::<f64>().ok());
+            let person = labels["person"].as_str().map(str::trim).unwrap_or("");
+            let resident = (labels["audience"] == "resident" && !person.is_empty()).then(|| {
+                let texts: Vec<String> = ["resident_de", "resident_en"]
+                    .into_iter()
+                    .filter_map(text)
+                    .collect();
+                Resident {
+                    person: person.to_owned(),
+                    name: name.to_owned(),
+                    text: match texts.is_empty() {
+                        true => summary.to_owned(),
+                        false => texts.join("\n\n"),
+                    },
+                    link: text("link").filter(|url| is_plain_link(url)),
+                }
+            });
             Alert {
                 issue,
                 detail,
                 blinds,
                 value,
+                resident,
             }
         })
         .collect();
@@ -253,6 +285,17 @@ pub fn dashboard_link(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "Grafana".to_owned());
     Some(Link { title, url })
+}
+
+/// Whether `url` is an http(s) address that can stand in a message as a link: nothing that
+/// would end the link or leave it (a space, a bracket, a quote).
+pub(crate) fn is_plain_link(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '\\' | '(' | ')' | '[' | ']')
+        })
 }
 
 /// Seconds of a Prometheus duration (`30m`, `1h30m`, `90s`, `2d`); `None` if it is none.
@@ -456,6 +499,51 @@ mod tests {
         for bad in ["", "30", "m", "soon", "500ms", "-5m"] {
             assert_eq!(duration_secs(bad), None, "{bad}");
         }
+    }
+
+    /// An alert is a resident's with both labels; its text is German, then English, else the
+    /// summary; its link only a plain http(s) address.
+    #[test]
+    fn an_alert_for_a_resident_is_told_by_its_labels() {
+        let json: Value = serde_json::from_str(
+            r#"{"status": "success", "data": {"alerts": [
+                {"state": "firing", "labels": {"alertname": "A", "audience": "resident", "person": "p1"},
+                 "annotations": {"summary": "s", "resident_de": "Hallo.", "resident_en": "Hello.",
+                                 "link": "https://help.example.org/backup"}},
+                {"state": "firing", "labels": {"alertname": "B", "audience": "resident", "person": "p1"},
+                 "annotations": {"summary": "only this", "link": "javascript:alert(1)"}},
+                {"state": "firing", "labels": {"alertname": "C", "audience": "resident"},
+                 "annotations": {"summary": "nobody named"}},
+                {"state": "firing", "labels": {"alertname": "D", "person": "p1"},
+                 "annotations": {"summary": "for the admins"}}
+            ]}}"#,
+        )
+        .unwrap();
+        let residents: Vec<Option<Resident>> = alerts_from(&json, None)
+            .into_iter()
+            .map(|alert| alert.resident)
+            .collect();
+        let resident = |name: &str, text: &str, link: Option<&str>| {
+            Some(Resident {
+                person: "p1".to_owned(),
+                name: name.to_owned(),
+                text: text.to_owned(),
+                link: link.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            residents,
+            [
+                resident(
+                    "A",
+                    "Hallo.\n\nHello.",
+                    Some("https://help.example.org/backup")
+                ),
+                resident("B", "only this", None),
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

@@ -118,6 +118,30 @@ resolved_notice = true
 # [links]
 # grafana_url = "https://grafana.example.org"
 
+# ── Notices to residents (optional) ───────────────────────────────────────────
+# A Prometheus alert with the labels audience="resident" and person="<id in the
+# house directory>" never goes into the alert room: its annotations resident_de
+# and resident_en (else summary), and link, go to that person in a private chat,
+# at their preferred linked Matrix account, else their house account. One message
+# per person and alert name in reminder_days, a reminder while it still fires
+# after them; a resolved alert's message is edited (not kind: event). More than
+# max_new_per_hour messages in an hour wait, with one line in the alert room.
+# The directory (GET <directory_url>/v1/snapshot) is read with the bearer token in
+# the environment variable directory_token_env. Without this section such alerts
+# are dropped. While notices wait for a directory that cannot be read for more
+# than an hour, the alert room gets one line.
+# The table [residents.links] gives a notice whose alert has no link annotation
+# its link, by the alert's group annotation (a plain http(s) address).
+# [residents]
+# directory_url = "http://directory.example:8080"
+# directory_token_env = "DIRECTORY_TOKEN"
+# directory_refresh_minutes = 15
+# directory_stale_after_minutes = 60
+# reminder_days = 14
+# max_new_per_hour = 3
+# [residents.links]
+# device-backups = "https://backups.example"
+
 # ── Containers ────────────────────────────────────────────────────────────────
 # The stacks switched off on purpose: containers with the label house-infra.stack
 # set to one of them are never an issue, whatever their state.

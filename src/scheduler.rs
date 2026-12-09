@@ -202,6 +202,8 @@ struct PromRead {
     evaluating: bool,
     /// Its firing `info` alerts, for the daily report.
     info: Vec<crate::state::Detail>,
+    /// Its firing alerts for one resident each: in none of the above, never in a room.
+    residents: Vec<prometheus::Alert>,
 }
 
 /// Prometheus' firing alerts, read on their own (also when the host's snapshot fails), and
@@ -258,6 +260,10 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                 }
             }
             for alert in firing {
+                if alert.resident.is_some() {
+                    read.residents.push(alert);
+                    continue;
+                }
                 if alert.issue.level == IssueLevel::Info {
                     read.info.push(alert.detail.clone());
                 }
@@ -327,6 +333,7 @@ async fn tick(ctx: &BotContext) -> (Round, Option<ProviderSnapshot>, Option<Moni
     };
 
     let prom = prometheus_issues(ctx).await;
+    crate::residents::process(ctx, &prom.residents, prom.seen).await;
     // after the round's alerts: what they hold as information is in it
     let monitoring = |ctx: &BotContext, prom: &PromRead| {
         ctx.config

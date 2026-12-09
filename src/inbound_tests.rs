@@ -68,6 +68,7 @@ async fn health_bot() -> Health {
         alerts: None,
         providers: Arc::new(Vec::new()),
         clock: Default::default(),
+        residents: None,
     };
     let inbound = inbound(&bot, &ctx).start().await.unwrap();
     Health {

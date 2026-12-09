@@ -26,6 +26,8 @@ pub struct BotContext {
     pub providers: Arc<Vec<Box<dyn Provider>>>,
     /// What time it is for the alerts (the system's; a test's own in a replay).
     pub clock: Clock,
+    /// The notices to residents (`[residents]`); `None`: alerts for residents are dropped.
+    pub residents: Option<Arc<crate::residents::Residents>>,
 }
 
 /// The time the alerts are handled at: the system's, or one a test sets (a replay of a recorded
