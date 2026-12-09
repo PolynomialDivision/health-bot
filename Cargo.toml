@@ -23,7 +23,3 @@ tracing            = "0.1"
 # The mock homeserver (mxbot_common::testing) for what the bot receives.
 mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 toml               = "1"
-
-# No panic = "abort" (unlike the other bots): panics are caught on purpose in
-# reading the host's answers (health-collect over SSH), one bad answer costs one round.
-# Its background loops still end the bot on a panic (mxbot_common::supervise).
