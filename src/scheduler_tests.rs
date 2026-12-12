@@ -403,6 +403,7 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
         resident_sent: Vec::new(),
         resident_held_told: false,
         resident_directory_unreadable: None,
+        house: Default::default(),
     };
     assert_eq!(serde_json::to_string_pretty(&state).unwrap(), EVERY_FIELD);
 

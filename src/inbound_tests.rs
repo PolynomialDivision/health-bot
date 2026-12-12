@@ -16,6 +16,7 @@ const ELSEWHERE: &str = "!elsewhere:example.org";
 const ADMIN_DM: &str = "!admin-dm:example.org";
 const ADMIN: &str = "@admin:example.org";
 const ALICE: &str = "@alice:example.org";
+const HOUSE_ROOM: &str = "!house-alerts:example.org";
 
 struct Health {
     server: Homeserver,
@@ -37,6 +38,11 @@ fn room(id: &str) -> &RoomId {
 /// The bot in its room, another room and an admin's direct chat, receiving as `main` does
 /// (no provider: the tests ask nothing that collects from the server).
 async fn health_bot() -> Health {
+    health_bot_with("").await
+}
+
+/// [`health_bot`] with `more` TOML after the example config, and in the house room too.
+async fn health_bot_with(more: &str) -> Health {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("health-inbound-{}", TransactionId::new()));
     let bot = server
@@ -50,11 +56,17 @@ async fn health_bot() -> Health {
         .unwrap();
     server.join(&bot, room(HOUSE)).await;
     server.join(&bot, room(ELSEWHERE)).await;
+    server.join(&bot, room(HOUSE_ROOM)).await;
     server
         .admin_dm(&bot, room(ADMIN_DM), &UserId::parse(ADMIN).unwrap())
         .await;
     server.accept_sends().await;
-    let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+    let config: Config = toml::from_str(&format!(
+        "{}\n{more}",
+        include_str!("../config.example.toml")
+    ))
+    .unwrap();
+    config.validate().unwrap();
     let ctx = BotContext {
         config: Arc::new(config),
         state: JsonFile::open(store.join("state.json"), IfDamaged::Quarantine)
@@ -251,5 +263,43 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
     };
     health.deliver(HOUSE, vec![asked()]).await;
     health.deliver(HOUSE, vec![asked()]).await;
+    assert_eq!(health.sent().await, [line(HOUSE, NO_ALERTS)]);
+}
+
+#[tokio::test]
+async fn the_house_room_takes_no_command() {
+    let health = health_bot_with(&format!(
+        "[prometheus]\nurl = \"http://prometheus:9090\"\n\n[house]\nroom_id = \"{HOUSE_ROOM}\"\n"
+    ))
+    .await;
+    let resident = from(HOUSE_ROOM, ALICE);
+    let commands = [
+        ("!health alerts", event_id!("$alerts")),
+        ("!health help", event_id!("$help")),
+        ("!health", event_id!("$summary")),
+        ("!health nonsense", event_id!("$unknown")),
+        ("!health quiet", event_id!("$refused")),
+    ];
+    let house: Vec<_> = commands
+        .iter()
+        .map(|(text, id)| resident.text_msg(*text).event_id(*id).into_raw_sync())
+        .chain([from(HOUSE_ROOM, ADMIN)
+            .text_msg("!health alerts")
+            .event_id(event_id!("$admin"))
+            .into_raw_sync()])
+        .collect();
+    health.deliver(HOUSE_ROOM, house).await;
+    assert_eq!(health.sent().await, []);
+
+    // the admin room as ever
+    health
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, ALICE)
+                .text_msg("!health alerts")
+                .event_id(event_id!("$asked"))
+                .into_raw_sync()],
+        )
+        .await;
     assert_eq!(health.sent().await, [line(HOUSE, NO_ALERTS)]);
 }

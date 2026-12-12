@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use mxbot_common::{
-    matrix_sdk::ruma::{OwnedEventId, OwnedRoomId},
+    matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
     reaction::Buttons,
 };
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,181 @@ pub struct State {
     /// Notices to residents wait for a house directory that cannot be read (until it can).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_directory_unreadable: Option<Unreadable>,
+
+    /// The house alerts (`[house]`, src/house.rs): their incidents in the house room. Not
+    /// written while empty; the image before ignores it.
+    #[serde(default, skip_serializing_if = "HouseState::is_empty")]
+    pub house: HouseState,
+}
+
+/// What the house alerts keep ([`crate::house`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct HouseState {
+    /// The incidents, open ones and resolved ones for a while (their edit may still wait).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidents: Vec<Incident>,
+    /// When the warning incidents of the last hour were opened (`max_new_warnings_per_hour`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings_opened: Vec<DateTime<Utc>>,
+    /// Since when the house loop cannot read Prometheus, or Prometheus evaluates no rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_since: Option<DateTime<Utc>>,
+    /// The house room's notice that the monitoring is blind (edited once it is back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_notice: Option<BlindNotice>,
+}
+
+impl HouseState {
+    pub fn is_empty(&self) -> bool {
+        self == &HouseState::default()
+    }
+}
+
+/// The notice in the house room that the monitoring has been blind for long.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BlindNotice {
+    /// Its name as a live message (`house-blind:<when blind began>`).
+    pub id: String,
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<OwnedEventId>,
+    /// When the monitoring was back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<DateTime<Utc>>,
+}
+
+/// One incident in the house room: the alert of its first stage and the alerts of the later
+/// stages (`parent`), on one message with a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Incident {
+    /// Its message's name as a live message (`house:<when it was opened>`).
+    pub id: String,
+    pub opened: DateTime<Utc>,
+    /// Since when its first stage is active (`activeAt`, else when it was opened).
+    pub since: DateTime<Utc>,
+    /// Its first stage's `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `kind: event`: posted once, never reminded, never edited to resolved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event: bool,
+    /// Its alerts, the first stage first, the others in the order they joined.
+    pub stages: Vec<Stage>,
+    /// Its severity now: one of its critical stages fires (or did last).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
+    /// It was critical at some point (its resolution is a note in the thread).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_critical: bool,
+    /// Its message, once it is out, and the bot's buttons under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<OwnedEventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<Buttons>,
+    /// The bot's messages in its thread (the newest ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<HouseNote>,
+    /// The number of the next note.
+    #[serde(default)]
+    pub next_note: u32,
+    /// Who said with ✋ that they take care of it, while that holds (or until its expiry
+    /// was told).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<HouseAck>,
+    /// A ✋ given before this does not count (the stage it was for is over, or it was the one
+    /// that expired).
+    pub ack_floor: DateTime<Utc>,
+    /// When the house was last told about it (its post, a new stage, a reminder).
+    pub last_notified: DateTime<Utc>,
+    #[serde(default)]
+    pub reminders: u32,
+    /// Its line in the admin room, once it was critical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<HouseMirror>,
+    /// Since when none of its alerts fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<DateTime<Utc>>,
+    /// Since when it is over (none of its alerts fired for its `settle`): when it went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<DateTime<Utc>>,
+}
+
+/// One alert of an [`Incident`]: a stage.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Stage {
+    /// The alert's code (its identity).
+    pub code: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
+    /// `subject`, else its summary.
+    pub subject: String,
+    /// Its summary (for the admin room).
+    pub summary: String,
+    /// `resident_de` and `resident_en`.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_secs: Option<i64>,
+    /// It fired in the last read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firing: bool,
+}
+
+/// A ✋ that holds an incident's reminders.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HouseAck {
+    pub by: OwnedUserId,
+    /// Their display name then.
+    pub name: String,
+    /// The reaction, the message it is on (read as long as it holds), and when it was given.
+    pub tap: OwnedEventId,
+    pub on: OwnedEventId,
+    pub at: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+}
+
+impl HouseAck {
+    pub fn holds(&self, now: DateTime<Utc>) -> bool {
+        now < self.until
+    }
+}
+
+/// A message of the bot's in an incident's thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HouseNote {
+    /// Its number in the incident (its live message is `<incident>/note:<n>`).
+    pub n: u32,
+    pub what: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<OwnedEventId>,
+}
+
+/// What a note in an incident's thread says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NoteKind {
+    /// A new stage (its index in `stages`), with @room if it is critical.
+    Stage { stage: usize, room: bool },
+    /// Nobody acknowledged it, with @room if it is critical.
+    Reminder { room: bool },
+    /// `by`'s ✋ ran out and it still fires: them, and @room if it is critical.
+    Expired {
+        by: OwnedUserId,
+        name: String,
+        room: bool,
+    },
+    /// Someone acknowledged it (quiet).
+    Acknowledged { name: String, until: DateTime<Utc> },
+    /// It is over, after this many seconds.
+    Resolved { after_secs: i64 },
+}
+
+/// An incident's line in the admin room.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HouseMirror {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<OwnedEventId>,
 }
 
 /// Since when notices wait for the directory, and whether the alert room was told (once).

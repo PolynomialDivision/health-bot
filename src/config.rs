@@ -29,6 +29,122 @@ pub struct Config {
     /// Alerts for one resident go to them as a private message (none: they are dropped).
     #[serde(default)]
     pub residents: Option<ResidentsConfig>,
+    /// Alerts for the whole house go to the house room (none: they go to the admins as any
+    /// other alert).
+    #[serde(default)]
+    pub house: Option<HouseConfig>,
+}
+
+/// `[house]`: Prometheus alerts with `audience="house"` go to the house room, one message per
+/// incident, acknowledged with ✋ by anyone in it (src/house.rs). Needs `[prometheus]`.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct HouseConfig {
+    /// The house room (its room ID).
+    pub room_id: String,
+    /// How often Prometheus' alerts are read for the house (seconds).
+    #[serde(default = "default_house_poll")]
+    pub poll_secs: u64,
+    /// A warning reminds in its thread this often while nobody acknowledged it.
+    #[serde(default = "default_warning_reminder")]
+    pub warning_reminder_minutes: u64,
+    /// A ✋ on a warning holds this long.
+    #[serde(default = "default_warning_ack")]
+    pub warning_ack_minutes: u64,
+    /// A critical incident reminds (with @room) this often while nobody acknowledged it.
+    #[serde(default = "default_critical_reminder")]
+    pub critical_reminder_minutes: u64,
+    /// A ✋ on a critical incident holds this long.
+    #[serde(default = "default_critical_ack")]
+    pub critical_ack_minutes: u64,
+    /// At most this many new warning incidents in an hour; the rest wait (critical ones never).
+    #[serde(default = "default_max_new_warnings")]
+    pub max_new_warnings_per_hour: u32,
+    /// The environment variable with the dead-man switch's check URL (never in the file, never
+    /// logged). None, or an empty variable: no ping.
+    #[serde(default)]
+    pub deadman_url_env: Option<String>,
+    /// While one of these alerts (by `alertname`) fires, the dead-man switch gets no ping.
+    #[serde(default)]
+    pub deadman_block_alerts: Vec<String>,
+}
+
+fn default_house_poll() -> u64 {
+    30
+}
+fn default_warning_reminder() -> u64 {
+    12 * 60
+}
+fn default_warning_ack() -> u64 {
+    12 * 60
+}
+fn default_critical_reminder() -> u64 {
+    60
+}
+fn default_critical_ack() -> u64 {
+    2 * 60
+}
+fn default_max_new_warnings() -> u32 {
+    3
+}
+
+impl HouseConfig {
+    /// How often an incident of this severity reminds while nobody acknowledged it.
+    pub fn reminder(&self, critical: bool) -> chrono::Duration {
+        let minutes = match critical {
+            true => self.critical_reminder_minutes,
+            false => self.warning_reminder_minutes,
+        };
+        chrono::Duration::minutes(minutes as i64)
+    }
+
+    /// How long a ✋ on an incident of this severity holds.
+    pub fn acknowledged_for(&self, critical: bool) -> chrono::Duration {
+        let minutes = match critical {
+            true => self.critical_ack_minutes,
+            false => self.warning_ack_minutes,
+        };
+        chrono::Duration::minutes(minutes as i64)
+    }
+
+    fn validate(&self) -> Result<()> {
+        mxbot_common::rooms::parse_room_id("[house] room_id", &self.room_id)?;
+        if !(5..=600).contains(&self.poll_secs) {
+            anyhow::bail!("[house] poll_secs must be between 5 and 600");
+        }
+        let minutes = [
+            self.warning_reminder_minutes,
+            self.warning_ack_minutes,
+            self.critical_reminder_minutes,
+            self.critical_ack_minutes,
+        ];
+        // at most a year: chrono's durations stay far from their limits
+        if minutes.iter().any(|m| !(1..=525_600).contains(m)) {
+            anyhow::bail!("[house] the *_minutes must be between 1 and 525600");
+        }
+        if self.max_new_warnings_per_hour == 0 {
+            anyhow::bail!("[house] max_new_warnings_per_hour must be at least 1");
+        }
+        if let Some(name) = &self.deadman_url_env {
+            let valid = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if !valid {
+                anyhow::bail!(
+                    "[house] deadman_url_env must name an environment variable (A-Z, 0-9, _), not {name:?}"
+                );
+            }
+        }
+        if self
+            .deadman_block_alerts
+            .iter()
+            .any(|a| a.trim().is_empty())
+        {
+            anyhow::bail!("[house] deadman_block_alerts must not have an empty name");
+        }
+        Ok(())
+    }
 }
 
 /// `[residents]`: Prometheus alerts with `audience="resident"` and `person` go to that person
@@ -157,6 +273,21 @@ impl Config {
                         "[residents.links] {group} must be a plain http(s):// address, not {url:?}"
                     );
                 }
+            }
+        }
+        if let Some(house) = &self.house {
+            if self.prometheus.is_none() {
+                anyhow::bail!("[house] needs [prometheus]: the house alerts are read from it");
+            }
+            house.validate()?;
+            // the house room takes no commands: the admins' rooms must stay apart from it
+            if [
+                self.rooms.room_id.as_str(),
+                self.rooms.effective_alert_room(),
+            ]
+            .contains(&house.room_id.as_str())
+            {
+                anyhow::bail!("[house] room_id must not be [rooms] room_id or alert_room_id");
             }
         }
         for job in &self.backups {
@@ -570,6 +701,73 @@ mod tests {
         assert!(with("directory_token = \"secret\"").is_err());
         assert!(with("max_new_per_hour = 0").unwrap().validate().is_err());
         assert!(with("reminder_days = 0").unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn the_house_section_is_optional_needs_prometheus_and_has_its_defaults() {
+        let example: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(example.house.is_none());
+        let on = |more: &str| -> Result<Config, toml::de::Error> {
+            toml::from_str(&format!(
+                "{EXAMPLE}\n[prometheus]\nurl = \"http://prometheus:9090\"\n\n[house]\nroom_id = \"!house:example.org\"\n{more}\n"
+            ))
+        };
+        let config = on("").unwrap();
+        config.validate().unwrap();
+        let house = config.house.unwrap();
+        assert_eq!(house.poll_secs, 30);
+        assert_eq!(house.reminder(false), chrono::Duration::hours(12));
+        assert_eq!(house.acknowledged_for(false), chrono::Duration::hours(12));
+        assert_eq!(house.reminder(true), chrono::Duration::hours(1));
+        assert_eq!(house.acknowledged_for(true), chrono::Duration::hours(2));
+        assert_eq!(house.max_new_warnings_per_hour, 3);
+        assert_eq!(house.deadman_url_env, None);
+        assert!(house.deadman_block_alerts.is_empty());
+        // the example's commented keys are the keys
+        let documented = EXAMPLE
+            .lines()
+            .skip_while(|l| *l != "# [house]")
+            .skip(1)
+            .take_while(|l| l.starts_with("# ") && l.contains(" = "))
+            .map(|l| l.trim_start_matches("# ").to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let all: Config = toml::from_str(&format!(
+            "{EXAMPLE}\n[prometheus]\nurl = \"http://p:9090\"\n\n[house]\n{documented}\n"
+        ))
+        .unwrap();
+        all.validate().unwrap();
+        assert_eq!(
+            all.house.unwrap().deadman_url_env.as_deref(),
+            Some("HOUSE_DEADMAN_URL")
+        );
+        // a URL in the file is refused, not ignored; so is a typo
+        assert!(on("deadman_url = \"https://hc-ping.example/x\"").is_err());
+        assert!(on("critical_reminder_minute = 5").is_err());
+        for bad in [
+            "poll_secs = 0",
+            "critical_ack_minutes = 0",
+            "max_new_warnings_per_hour = 0",
+            "deadman_url_env = \"https://hc-ping.example/x\"",
+            "deadman_block_alerts = [\"\"]",
+        ] {
+            assert!(on(bad).unwrap().validate().is_err(), "{bad}");
+        }
+        let bad_room = toml::from_str::<Config>(&format!(
+            "{EXAMPLE}\n[prometheus]\nurl = \"http://p:9090\"\n\n[house]\nroom_id = \"house\"\n"
+        ))
+        .unwrap();
+        assert!(bad_room.validate().is_err());
+        let admin_room = toml::from_str::<Config>(&format!(
+            "{EXAMPLE}\n[prometheus]\nurl = \"http://p:9090\"\n\n[house]\nroom_id = \"!your-health-room:your-server.com\"\n"
+        ))
+        .unwrap();
+        assert!(admin_room.validate().is_err());
+        let without_prometheus: Config = toml::from_str(&format!(
+            "{EXAMPLE}\n[house]\nroom_id = \"!house:example.org\"\n"
+        ))
+        .unwrap();
+        assert!(without_prometheus.validate().is_err());
     }
 
     // These values end up in a remote shell command, so the allow-lists

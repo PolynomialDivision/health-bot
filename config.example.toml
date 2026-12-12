@@ -142,6 +142,40 @@ resolved_notice = true
 # [residents.links]
 # device-backups = "https://backups.example"
 
+# ── House alerts (optional) ───────────────────────────────────────────────────
+# A Prometheus alert with the label audience="house" goes to the house room
+# instead of the alert room: one message per incident (kind icon, subject, the
+# annotations resident_de and resident_en, since when, its stage, who is on it),
+# edited to "✅ resolved after …" once it is over (not kind: event). An alert
+# whose annotation parent names a firing alert with the same other labels is a
+# later stage of that incident (escalation is Prometheus' rules). Anyone in the
+# room acknowledges with ✋ (on the message or a message of the bot's in its
+# thread): no reminders while it holds (warning 12 h, critical 2 h); a new stage
+# voids it. Reminders in the thread while nobody is on it: warning every 12 h,
+# critical every hour with @room (the bot needs the power level for @room). A
+# critical incident is also a line in the alert room. More than
+# max_new_warnings_per_hour new warnings in an hour wait; critical ones never.
+# Blind for 2 h (Prometheus not readable or not evaluating): one notice in the
+# house room. The admins' 🔕 and !health quiet do not touch any of it. Needs
+# [prometheus]; the house room must be in [security] allowed_rooms. Without this
+# section such alerts go to the alert room like any other. The house room is
+# delivery-only: the bot ignores every !health command there (no answer), so it
+# must not be [rooms] room_id or alert_room_id.
+# deadman_url_env names an environment variable with a dead-man switch's check
+# URL (e.g. healthchecks.io): pinged every minute while the bot reads Prometheus
+# with a fresh Watchdog, syncs with Matrix, its house messages go out, and none of
+# deadman_block_alerts fires. Without it (or with the variable empty): no ping.
+# [house]
+# room_id = "!house-alerts:your-server.com"
+# poll_secs = 30
+# warning_reminder_minutes = 720
+# warning_ack_minutes = 720
+# critical_reminder_minutes = 60
+# critical_ack_minutes = 120
+# max_new_warnings_per_hour = 3
+# deadman_url_env = "HOUSE_DEADMAN_URL"
+# deadman_block_alerts = []
+
 # ── Containers ────────────────────────────────────────────────────────────────
 # The stacks switched off on purpose: containers with the label house-infra.stack
 # set to one of them are never an issue, whatever their state.

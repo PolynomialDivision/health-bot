@@ -30,6 +30,31 @@ pub struct Alert {
     pub value: Option<f64>,
     /// Set for an alert that belongs to one resident: it goes to them, never into the room.
     pub resident: Option<Resident>,
+    /// Set for an alert for the whole house (`audience="house"`): with `[house]` it goes to the
+    /// house room (src/house.rs), never into the alert room.
+    pub house: Option<House>,
+}
+
+/// What an alert with the label `audience="house"` says to the house (src/house.rs). Its kind,
+/// subject, parent, `settle` and `activeAt` are in its [`Detail`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct House {
+    /// Its other labels but the severity, as in its code: a later stage of the same incident has
+    /// the same.
+    pub target: String,
+    /// `severity="critical"` (anything else is a warning).
+    pub critical: bool,
+    /// `resident_de` and `resident_en`, German first; without both, the summary.
+    pub text: String,
+    /// `link`: an http(s) address shown after the text.
+    pub link: Option<String>,
+}
+
+impl House {
+    /// The code of the alert of this incident's first stage, if this one names its `parent`.
+    pub fn parent_code(&self, parent: &str) -> String {
+        format!("prometheus:{parent}:{}", self.target)
+    }
 }
 
 /// What an alert with the labels `audience="resident"` and `person` says to that person.
@@ -225,20 +250,26 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
                 .unwrap_or_default();
             let value = a["value"].as_str().and_then(|v| v.parse::<f64>().ok());
             let person = labels["person"].as_str().map(str::trim).unwrap_or("");
-            let resident = (labels["audience"] == "resident" && !person.is_empty()).then(|| {
-                let texts: Vec<String> = ["resident_de", "resident_en"]
-                    .into_iter()
-                    .filter_map(text)
-                    .collect();
-                Resident {
+            let texts: Vec<String> = ["resident_de", "resident_en"]
+                .into_iter()
+                .filter_map(text)
+                .collect();
+            let resident_text = match texts.is_empty() {
+                true => summary.to_owned(),
+                false => texts.join("\n\n"),
+            };
+            let resident =
+                (labels["audience"] == "resident" && !person.is_empty()).then(|| Resident {
                     person: person.to_owned(),
                     name: name.to_owned(),
-                    text: match texts.is_empty() {
-                        true => summary.to_owned(),
-                        false => texts.join("\n\n"),
-                    },
+                    text: resident_text.clone(),
                     link: text("link").filter(|url| is_plain_link(url)),
-                }
+                });
+            let house = (labels["audience"] == "house").then(|| House {
+                target: target.clone(),
+                critical: issue.level == IssueLevel::Critical,
+                text: resident_text.clone(),
+                link: text("link").filter(|url| is_plain_link(url)),
             });
             Alert {
                 issue,
@@ -246,6 +277,7 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
                 blinds,
                 value,
                 resident,
+                house,
             }
         })
         .collect();

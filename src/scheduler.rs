@@ -264,6 +264,11 @@ async fn prometheus_issues(ctx: &BotContext) -> PromRead {
                     read.residents.push(alert);
                     continue;
                 }
+                // with [house], an alert for the house is the house loop's (src/house.rs) alone;
+                // without it, it goes to the admins like any other
+                if alert.house.is_some() && ctx.config.house.is_some() {
+                    continue;
+                }
                 if alert.issue.level == IssueLevel::Info {
                     read.info.push(alert.detail.clone());
                 }

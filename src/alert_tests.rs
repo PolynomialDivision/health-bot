@@ -200,7 +200,7 @@ impl Taps {
     }
 
     /// Every reaction taken back.
-    fn take_back(&self) {
+    pub(crate) fn take_back(&self) {
         self.0.lock().unwrap().clear();
     }
 }

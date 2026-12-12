@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
-    dispatch::{Command, Event, InboundBuilder},
+    dispatch::{Command, Event, InboundBuilder, Kind, Rooms},
     persist::{IfDamaged, JsonFile},
     supervise::{supervise, supervise_ticking},
     Bot,
@@ -14,6 +14,7 @@ mod commands;
 mod config;
 mod context;
 mod format;
+mod house;
 mod prometheus;
 mod providers;
 mod reports;
@@ -90,6 +91,19 @@ async fn main() -> Result<()> {
         false => None,
     };
 
+    // ── House alerts (`[house]`): their own messages, outbox and loop ──────────
+    let house = house::open(
+        client.clone(),
+        state.clone(),
+        Arc::clone(&config),
+        zone,
+        Default::default(),
+        alert_room_id.clone(),
+        &store_path.join(house::OUTBOX_FILE),
+        mxbot_common::outbox::Policy::default(),
+    )
+    .await?;
+
     let ctx = BotContext {
         config: Arc::clone(&config),
         state,
@@ -110,6 +124,9 @@ async fn main() -> Result<()> {
     if let Some(live) = alert_messages {
         supervise("alert messages", live.run());
     }
+    if let Some(house) = &house {
+        supervise("house messages", house.live().clone().run());
+    }
 
     // ── Command handler ───────────────────────────────────────────────────────
     inbound(&bot, &ctx).start().await?;
@@ -125,16 +142,32 @@ async fn main() -> Result<()> {
     supervise_ticking("health scheduler", within, |alive| {
         scheduler::run(ctx, alive)
     });
+    // the house alerts in a loop of their own: never waiting for the SSH snapshot
+    if let Some(house) = house {
+        let within = house::within(config.house.as_ref().expect("[house] is configured"));
+        supervise_ticking("house alerts", within, |alive| house::run(house, alive));
+    }
 
     // ── Sync loop ─────────────────────────────────────────────────────────────
     bot.run().await
 }
 
-/// `!health` commands in any room the bot is in (the admin console runs in the pipeline).
+/// `!health` commands in any room the bot is in but the house room (the admin console runs
+/// in the pipeline).
 fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let ctx = ctx.clone();
+    // The house room only gets the house alerts: residents there run no command (`alerts`
+    // would show the admins' muted ones), and get no answer either.
+    let house_room = ctx.config.house.as_ref().and_then(|house| {
+        mxbot_common::rooms::parse_room_id("[house] room_id", &house.room_id).ok()
+    });
     bot.inbound()
         .commands(commands::COMMANDS)
+        .rooms(Rooms::check_kind(move |event: Event, kind: Kind| {
+            let delivery_only =
+                kind == Kind::Command && house_room.as_deref() == Some(event.room.room_id());
+            async move { !delivery_only }
+        }))
         .on_command(move |event: Event, command: Command| {
             let ctx = ctx.clone();
             async move {
@@ -160,6 +193,8 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
 
 #[cfg(test)]
 mod alert_tests;
+#[cfg(test)]
+mod house_tests;
 #[cfg(test)]
 mod inbound_tests;
 #[cfg(test)]
