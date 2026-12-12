@@ -251,21 +251,17 @@ fn taken_back(event: &str) -> What {
 
 /// The open message of the boiler's first stage, since 10:50, nobody on it.
 fn open_body() -> String {
-    format!(
-        "📡 **Boiler**\n{DE}\n\n{EN}\nSeit 10:50 · Since 10:50\n✋ = Ich kümmere mich · I'm on it"
-    )
+    format!("📡 **Boiler**\n{EN}\nSince 10:50\n✋ = I'm on it")
 }
 
 fn acked_body(name: &str, until: &str) -> String {
-    format!(
-        "📡 **Boiler**\n{DE}\n\n{EN}\nSeit 10:50 · Since 10:50\n✋ {name} kümmert sich bis {until} · is on it until {until}"
-    )
+    format!("📡 **Boiler**\n{EN}\nSince 10:50\n✋ {name} is on it until {until}")
 }
 
-const REMINDER: &str = "🔁 **Erinnerung · Reminder** · **Boiler**\nNoch aktiv, niemand hat ✋ gegeben · Still active, nobody has tapped ✋";
+const REMINDER: &str = "🔁 **Reminder** · **Boiler**\nStill active, nobody has tapped ✋";
 
 fn ack_note(name: &str, until: &str) -> String {
-    format!("✋ {name} kümmert sich bis {until} · is on it until {until}")
+    format!("✋ {name} is on it until {until}")
 }
 
 // ── Acknowledgement ──────────────────────────────────────────────────────────
@@ -329,7 +325,7 @@ async fn anyones_hand_acknowledges_a_warning_until_it_runs_out() {
     assert_eq!(hb.sent_to(HOUSE_ROOM, from).await, []);
     // run out, still active: the message back to nobody, and Alice reminded (not the room)
     hb.round(12 * 60 + 2).await;
-    let expired = "⌛ alice · **Boiler**\nDein ✋ ist abgelaufen, es ist noch aktiv · Your ✋ has run out, it is still active";
+    let expired = "⌛ alice · **Boiler**\nYour ✋ has run out, it is still active";
     assert_eq!(
         hb.sent_to(HOUSE_ROOM, from).await,
         [edit(&root, &open_body()), in_thread(&root, expired)]
@@ -396,7 +392,7 @@ async fn a_critical_incident_reminds_every_hour_until_someone_is_on_it() {
     assert_eq!(hb.sent_to(HOUSE_ROOM, from).await, []);
     // run out: Bob and the room
     hb.round(182).await;
-    let expired = "⌛ bob · **Boiler**\nDein ✋ ist abgelaufen, es ist noch aktiv · Your ✋ has run out, it is still active";
+    let expired = "⌛ bob · **Boiler**\nYour ✋ has run out, it is still active";
     assert_eq!(
         hb.sent_to(HOUSE_ROOM, from).await,
         [edit(&root, &open_body()), in_thread(&root, expired)]
@@ -447,10 +443,8 @@ async fn a_new_stage_voids_the_acknowledgement_and_tells_the_house() {
     ]);
     let from = hb.count().await;
     hb.round(120).await;
-    let staged = format!(
-        "📡 **Boiler** · Stufe 2 · Stage 2\n{LATER_DE}\n\n{LATER_EN}\nSeit 10:50 · Since 10:50\n✋ = Ich kümmere mich · I'm on it"
-    );
-    let note = format!("⏫ **Stufe 2 · Stage 2** · **Boiler**\n{LATER_DE}\n\n{LATER_EN}");
+    let staged = format!("📡 **Boiler** · Stage 2\n{LATER_EN}\nSince 10:50\n✋ = I'm on it");
+    let note = format!("⏫ **Stage 2** · **Boiler**\n{LATER_EN}");
     assert_eq!(
         hb.sent_to(HOUSE_ROOM, from).await,
         [edit(&root, &staged), in_thread(&root, &note)]
@@ -515,7 +509,7 @@ async fn an_event_is_posted_once_and_left_as_it_is() {
     hb.round(0).await;
     assert_eq!(
         hb.sent_to(HOUSE_ROOM, 0).await,
-        [post(&format!("⚡ **Power**\n{DE}\n\n{EN}"))]
+        [post(&format!("⚡ **Power**\n{EN}"))]
     );
     assert_eq!(hb.all().await[0].2["m.mentions"], json!({"room": true}));
     let from = hb.count().await;
@@ -616,16 +610,13 @@ async fn a_resolved_incident_is_edited_here_and_in_the_admin_room() {
     assert_eq!(hb.all().await.len(), from, "gone, not for its settle yet");
     hb.round(15).await;
     // gone at 10:10 UTC, since 09:50: 20 minutes
-    let resolved = format!("✅ **Boiler**: Entwarnung nach 20m · Resolved after 20m\n{DE}\n\n{EN}");
+    let resolved = format!("✅ **Boiler**: Resolved after 20m\n{EN}");
     assert_eq!(
         hb.sent_to(HOUSE_ROOM, from).await,
         [
             edit(&root, &resolved),
             taken_back(&button_event),
-            in_thread(
-                &root,
-                "✅ **Boiler**: Entwarnung nach 20m · Resolved after 20m"
-            ),
+            in_thread(&root, "✅ **Boiler**: Resolved after 20m"),
         ]
     );
     assert_eq!(
@@ -763,9 +754,8 @@ async fn two_hours_blind_are_told_to_the_house_once() {
     hb.round(119).await;
     assert_eq!(hb.count().await, 0);
     hb.round(120).await;
-    let notice = "🛠 **Hausüberwachung gestört · House monitoring impaired**\n\
-        Seit 11:00 kann der Bot die Überwachung nicht lesen: Hausalarme kommen erst, wenn sie wieder da ist. \
-        · Since 11:00 the bot cannot read the monitoring: house alerts arrive only once it is back.";
+    let notice = "🛠 **House monitoring impaired**\n\
+        Since 11:00 the bot cannot read the monitoring: house alerts arrive only once it is back.";
     assert_eq!(hb.sent_to(HOUSE_ROOM, 0).await, [post(notice)]);
     assert_eq!(hb.all().await[0].2["msgtype"], "m.notice");
     hb.round(180).await;
@@ -776,7 +766,7 @@ async fn two_hours_blind_are_told_to_the_house_once() {
         hb.sent_to(HOUSE_ROOM, 1).await,
         [edit(
             "$sent-1",
-            "✅ **Hausüberwachung wieder da · House monitoring back**\nGestört von 11:00 bis 14:20 · Impaired from 11:00 to 14:20"
+            "✅ **House monitoring back**\nImpaired from 11:00 to 14:20"
         )]
     );
 }
@@ -849,7 +839,7 @@ fn a_stage_alert_reads_its_parent_and_labels() {
     let alerts = read(vec![stage("B", "critical", "A", "boiler")]);
     let house = alerts[0].house.as_ref().unwrap();
     assert!(house.critical);
-    assert_eq!(house.text, format!("{LATER_DE}\n\n{LATER_EN}"));
+    assert_eq!(house.text, LATER_EN);
     assert_eq!(
         house.parent_code(alerts[0].detail.parent.as_deref().unwrap()),
         "prometheus:A:audience=house,device=boiler"
@@ -1023,4 +1013,30 @@ fn the_ping_waits_for_stuck_or_failed_house_messages() {
     assert_eq!(check(&[row(HOUSE_ROOM, "failed", 8000, Some(4000))]), None);
     assert_eq!(check(&[row(HOUSE_ROOM, "cancelled", 400, Some(60))]), None);
     assert_eq!(check(&[row(HOUSE_ROOM, "sent", 400, Some(60))]), None);
+}
+
+#[test]
+fn a_house_message_is_english_and_falls_back_to_german_then_the_summary() {
+    let text = |alert: Value| {
+        let json = json!({"status": "success", "data": {"alerts": [alert]}});
+        let alerts = crate::prometheus::alerts_from(&json, None);
+        alerts[0]
+            .house
+            .as_ref()
+            .expect("a house alert")
+            .text
+            .clone()
+    };
+    assert_eq!(text(alert("BoilerDown", "warning", "boiler")), EN);
+    let mut german = alert("BoilerDown", "warning", "boiler");
+    german["annotations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resident_en");
+    assert_eq!(text(german.clone()), DE);
+    german["annotations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resident_de");
+    assert_eq!(text(german), "boiler does not answer");
 }

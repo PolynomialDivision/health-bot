@@ -44,7 +44,8 @@ pub struct House {
     pub target: String,
     /// `severity="critical"` (anything else is a warning).
     pub critical: bool,
-    /// `resident_de` and `resident_en`, German first; without both, the summary.
+    /// `resident_en`: house messages are English only. Without it `resident_de`, else the
+    /// summary.
     pub text: String,
     /// `link`: an http(s) address shown after the text.
     pub link: Option<String>,
@@ -268,7 +269,9 @@ pub fn alerts_from(json: &Value, grafana_url: Option<&str>) -> Vec<Alert> {
             let house = (labels["audience"] == "house").then(|| House {
                 target: target.clone(),
                 critical: issue.level == IssueLevel::Critical,
-                text: resident_text.clone(),
+                text: text("resident_en")
+                    .or_else(|| text("resident_de"))
+                    .unwrap_or_else(|| summary.to_owned()),
                 link: text("link").filter(|url| is_plain_link(url)),
             });
             Alert {

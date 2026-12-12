@@ -145,7 +145,8 @@ resolved_notice = true
 # ── House alerts (optional) ───────────────────────────────────────────────────
 # A Prometheus alert with the label audience="house" goes to the house room
 # instead of the alert room: one message per incident (kind icon, subject, the
-# annotations resident_de and resident_en, since when, its stage, who is on it),
+# annotation resident_en, since when, its stage, who is on it; house messages are
+# English only, resident_de is shown only without resident_en),
 # edited to "✅ resolved after …" once it is over (not kind: event). An alert
 # whose annotation parent names a firing alert with the same other labels is a
 # later stage of that incident (escalation is Prometheus' rules). Anyone in the

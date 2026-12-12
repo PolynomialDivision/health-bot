@@ -11,7 +11,7 @@
 //!   their own, with a long `for:`; this bot has no escalation clock). A stage alert whose parent
 //!   neither fires nor has an open incident is an incident of its own.
 //! * Its message ([`Incident`], a live message of its own outbox `house-outbox.json`): the
-//!   kind's icon, subject and text (`resident_de`, `resident_en`), since when, its stage, who
+//!   kind's icon, subject and text (`resident_en`; house messages are English only), since when, its stage, who
 //!   acknowledged it until when; edited to "✅ resolved after …" once none of its alerts fired
 //!   for its `settle` (not `kind: event`: posted once, never edited to resolved). A new stage,
 //!   a reminder, an acknowledgement, an expired one and the resolution go into its thread.
@@ -1381,7 +1381,7 @@ fn clock_label(at: DateTime<Utc>, now: DateTime<Utc>, zone: Zone) -> String {
     let (at, now) = (zone.local(at), zone.local(now));
     match at.date() == now.date() {
         true => at.format("%H:%M").to_string(),
-        false => at.format("%d.%m. %H:%M").to_string(),
+        false => at.format("%d %b %H:%M").to_string(),
     }
 }
 
@@ -1398,9 +1398,7 @@ pub(crate) fn root_text(incident: &Incident, now: DateTime<Utc>, zone: Zone) -> 
         return Text::new()
             .markup("✅ ")
             .bold(stage.subject.clone())
-            .trusted_markup(format!(
-                ": Entwarnung nach {after} · Resolved after {after}\n"
-            ))
+            .trusted_markup(format!(": Resolved after {after}\n"))
             .push(stage.text.clone());
     }
     let mut text = Text::new()
@@ -1408,21 +1406,19 @@ pub(crate) fn root_text(incident: &Incident, now: DateTime<Utc>, zone: Zone) -> 
         .bold(stage.subject.clone());
     if n > 0 {
         let n = n + 1;
-        text = text.trusted_markup(format!(" · Stufe {n} · Stage {n}"));
+        text = text.trusted_markup(format!(" · Stage {n}"));
     }
     text = text.markup("\n").push(stage.text.clone());
     if !incident.event {
         let since = clock_label(incident.since, now, zone);
-        text = text.trusted_markup(format!("\nSeit {since} · Since {since}"));
+        text = text.trusted_markup(format!("\nSince {since}"));
         text = match incident.ack.as_ref().filter(|ack| ack.holds(now)) {
             Some(ack) => {
                 let until = clock_label(ack.until, now, zone);
-                text.markup("\n✋ ").push(format!(
-                    "{} kümmert sich bis {until} · is on it until {until}",
-                    ack.name
-                ))
+                text.markup("\n✋ ")
+                    .push(format!("{} is on it until {until}", ack.name))
             }
-            None => text.markup("\n✋ = Ich kümmere mich · I'm on it"),
+            None => text.markup("\n✋ = I'm on it"),
         };
     }
     if let Some(url) = &stage.link {
@@ -1446,7 +1442,7 @@ fn note_message(
             let stage_n = *stage + 1;
             let of = incident.stages.get(*stage)?;
             let text = Text::new()
-                .trusted_markup(format!("⏫ **Stufe {stage_n} · Stage {stage_n}** · "))
+                .trusted_markup(format!("⏫ **Stage {stage_n}** · "))
                 .bold(of.subject.clone())
                 .markup("\n")
                 .push(of.text.clone());
@@ -1454,11 +1450,9 @@ fn note_message(
         }
         NoteKind::Reminder { room } => {
             let text = Text::new()
-                .markup("🔁 **Erinnerung · Reminder** · ")
+                .markup("🔁 **Reminder** · ")
                 .bold(subject)
-                .markup(
-                    "\nNoch aktiv, niemand hat ✋ gegeben · Still active, nobody has tapped ✋",
-                );
+                .markup("\nStill active, nobody has tapped ✋");
             with_room(format::message(text), *room)
         }
         NoteKind::Expired { by, name, room } => {
@@ -1467,14 +1461,14 @@ fn note_message(
                 .mention(by, name.clone())
                 .markup(" · ")
                 .bold(subject)
-                .markup("\nDein ✋ ist abgelaufen, es ist noch aktiv · Your ✋ has run out, it is still active");
+                .markup("\nYour ✋ has run out, it is still active");
             with_room(format::message(text), *room)
         }
         NoteKind::Acknowledged { name, until } => {
             let until = clock_label(*until, now, zone);
-            let text = Text::new().markup("✋ ").push(format!(
-                "{name} kümmert sich bis {until} · is on it until {until}"
-            ));
+            let text = Text::new()
+                .markup("✋ ")
+                .push(format!("{name} is on it until {until}"));
             format::message(text).notice()
         }
         NoteKind::Resolved { after_secs } => {
@@ -1482,9 +1476,7 @@ fn note_message(
             let text = Text::new()
                 .markup("✅ ")
                 .bold(subject)
-                .trusted_markup(format!(
-                    ": Entwarnung nach {after} · Resolved after {after}"
-                ));
+                .trusted_markup(format!(": Resolved after {after}"));
             format::message(text)
         }
     };
@@ -1532,17 +1524,16 @@ fn blind_text(notice: &BlindNotice, now: DateTime<Utc>, zone: Zone) -> Text {
     let since = clock_label(notice.since, now, zone);
     match notice.ended {
         None => Text::new()
-            .markup("🛠 **Hausüberwachung gestört · House monitoring impaired**\n")
+            .markup("🛠 **House monitoring impaired**\n")
             .push(format!(
-                "Seit {since} kann der Bot die Überwachung nicht lesen: Hausalarme kommen erst, wenn sie wieder da ist. \
-                 · Since {since} the bot cannot read the monitoring: house alerts arrive only once it is back."
+                "Since {since} the bot cannot read the monitoring: house alerts arrive only once it is back."
             )),
         Some(ended) => {
             let ended = clock_label(ended, now, zone);
             Text::new()
-                .markup("✅ **Hausüberwachung wieder da · House monitoring back**\n")
+                .markup("✅ **House monitoring back**\n")
                 .push(format!(
-                    "Gestört von {since} bis {ended} · Impaired from {since} to {ended}"
+                    "Impaired from {since} to {ended}"
                 ))
         }
     }
