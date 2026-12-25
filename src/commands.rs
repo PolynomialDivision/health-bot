@@ -336,7 +336,6 @@ fn friendly_alert_label(code: &str) -> String {
         "array_degraded" => "Array degraded",
         "array_error" => "Array error",
         "array_stopped" => "Array stopped",
-        "parity_errors" => "Parity errors",
         "high_memory" => "High memory usage",
         "container_not_running" => "Container down",
         "container_restarts" => "Container restarting",

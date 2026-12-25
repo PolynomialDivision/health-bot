@@ -99,7 +99,7 @@ one_message = true
 # 🔕 from an admin (admin_users) on an alert message acknowledges its alerts for
 # 30 days: no repeats, and no new message when one comes back within 7 days of
 # being gone, until it gets worse (a higher level, more reallocated or pending
-# sectors, more parity errors: "📈 Worse than when acknowledged" in its thread).
+# sectors: "📈 Worse than when acknowledged" in its thread).
 # Taken back, it ends. Being resolved is still shown; the daily report names what
 # is acknowledged in one line. The bot puts a 🔕 under each alert message as a
 # button. Only with one_message.

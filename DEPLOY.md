@@ -228,7 +228,7 @@ nobody. After the cooldown an alert that is still there is repeated as `🔁 Sti
 that message's thread. An admin's 🔕 on the message (the bot puts one there as a button)
 acknowledges the alerts on it for 30 days: no repeats, and no new message when one comes back
 within 7 days of being gone, until it gets worse (a higher level; more reallocated or pending
-sectors or parity errors), which is said in the thread as `📈 Worse than when acknowledged`.
+sectors), which is said in the thread as `📈 Worse than when acknowledged`.
 Taken back, it ends. The daily report names what is acknowledged in one line. `!health alerts`
 lists each acknowledged alert with `🔕 acknowledged until <day date time>, sooner if it gets
 worse` (in the bot's zone); when the server does not say within 5 seconds, the answer ends with

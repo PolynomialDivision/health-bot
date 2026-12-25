@@ -832,17 +832,8 @@ pub(crate) fn score(snap: &UnraidSnapshot, thr: &Thresholds) -> (u8, Vec<HealthI
         }
         _ => {}
     }
-    if snap.array.parity_errors > 0 {
-        push(
-            &mut issues,
-            IssueLevel::Warning,
-            "parity_errors",
-            &format!("Parity errors detected: {}", snap.array.parity_errors),
-            15,
-            &mut deductions,
-        );
-        with_value(&mut issues, snap.array.parity_errors);
-    }
+    // Parity errors are no issue here, only shown with the array: the monitoring's rule
+    // (UnraidParityErrors) reports them, for a limited time after the check.
 
     for disk in &snap.disks {
         if disk.status != DiskStatus::Ok
@@ -1114,6 +1105,18 @@ mod tests {
         assert_eq!(parse_array_status(&var).parity_errors, 5);
         let old = parse_flat_ini("mdState=\"STARTED\"\nsbNumErrors=\"3\"\n");
         assert_eq!(parse_array_status(&old).parity_errors, 3);
+    }
+
+    #[test]
+    fn parity_errors_are_shown_with_the_array_but_are_no_issue() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 21, 10, 0, 0).unwrap();
+        let mut snap = snapshot(Vec::new(), now);
+        snap.array.parity_errors = 5;
+        let (points, issues) = score(&snap, &Thresholds::default());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(points, 100);
+        assert!(crate::reports::full_report(&snap).contains("Parity errors: 5"));
+        assert!(crate::reports::parity_report(&snap).contains("Errors: 5"));
     }
 
     #[test]

@@ -455,8 +455,8 @@ pub struct HealthIssue {
     pub code: String,
     pub message: String,
     pub deduction: u8,
-    /// The number it is about, where more is worse (a disk's reallocated or pending sectors,
-    /// the parity errors): an acknowledged issue whose number rises is reported again.
+    /// The number it is about, where more is worse (a disk's reallocated or pending sectors):
+    /// an acknowledged issue whose number rises is reported again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
 }
